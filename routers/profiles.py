@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import Response
 from models import PlanPreviewRequest, PlanPreviewResponse
-from service import plan_preview, profiles_service, profile_db, run_store
+from service import plan_preview, profile_dbs_service, profiles_service, profile_db, run_store
 
 router = APIRouter(prefix="/api/v1/store", tags=["profiles"])
 
@@ -52,6 +52,12 @@ async def remove_profile(profile_id: str):
     if not ok:
         raise HTTPException(status_code=404, detail="Profile not found")
     return {"ok": True}
+
+
+@router.get("/GetProfileDbs")
+async def get_profile_dbs():
+    """Every profile's database with its totals (screens with data, rows, last generation): the Profile DBs page."""
+    return await profile_dbs_service.list_profile_dbs()
 
 
 @router.get("/GetProfileDb/{profile_id}")
