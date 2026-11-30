@@ -6,10 +6,16 @@ One Postgres database per demo profile.
   - Each profile gets its OWN database on the same server with the same credentials, named
     ddp_<profile-slug>_<hash>. It is created automatically when the profile is first saved and dropped
     when the profile is deleted.
-  - Inside a profile database there are 4 fixed tables (see PROFILE_DB_DDL). Generated rows are stored
+  - Inside a profile database there are 5 fixed tables (see PROFILE_DB_DDL). Generated rows are stored
     as JSONB, so a new screen or a changed field list never needs a table change.
 
-Safe to call repeatedly: creation, migration and drop are all idempotent.
+      dd_runs            one row per Generate click (a "generation event")
+      dd_screen_versions one row per screen version: each screen has its own v1, v2, v3 ... and one current version
+      dd_run_screens     what an event did to a screen (new version / appended rows / failed / reused)
+      dd_rows            the rows; screen_version_id says which screen version they belong to, run_id which event added them
+
+Safe to call repeatedly: creation, migration and drop are all idempotent. Schema version 2 (per-screen versions)
+is applied to older databases automatically, the first time they are opened (see _migrate).
 """
 
 import asyncio
@@ -27,7 +33,10 @@ logger = logging.getLogger(__name__)
 NAME_PREFIX = "ddp_"
 # CREATE/DROP DATABASE cannot take parameters, so the identifier is validated hard before it is quoted.
 _NAME_RE = re.compile(r"^ddp_[a-z0-9_]{1,58}$")
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+# Serialises schema migration across workers (the save path uses its own key, see run_store.py).
+_MIGRATION_LOCK_KEY = 7_411_002
 
 # Open at most this many profile pools at once; the least recently used one is closed.
 MAX_OPEN_POOLS = 6
@@ -39,7 +48,9 @@ CREATE TABLE IF NOT EXISTS dd_schema_version (
     applied_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- One row per version of this profile's data (v1, v2, ...)
+-- One row per Generate click (a "generation event"). Since schema v2 it is no longer the container of the data:
+-- the data lives in dd_screen_versions. version_no is kept for older databases and always equals seq_no for new
+-- events; is_current is no longer used.
 CREATE TABLE IF NOT EXISTS dd_runs (
     id                  BIGSERIAL PRIMARY KEY,
     version_no          INT NOT NULL UNIQUE,
@@ -61,8 +72,38 @@ CREATE TABLE IF NOT EXISTS dd_runs (
     started_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     finished_at         TIMESTAMPTZ
 );
+ALTER TABLE dd_runs ADD COLUMN IF NOT EXISTS seq_no INT;      -- per-profile counter of events, shown as "#12"
+CREATE UNIQUE INDEX IF NOT EXISTS ux_dd_runs_seq_no ON dd_runs (seq_no);
 
--- The screens generated inside a version
+-- One row per version of one screen (v1, v2, ...). Exactly one version per screen is current.
+-- screen_key identifies the screen: its KMS screen id (upper case), or its name when it has no id.
+CREATE TABLE IF NOT EXISTS dd_screen_versions (
+    id              BIGSERIAL PRIMARY KEY,
+    screen_key      TEXT NOT NULL,
+    screen          TEXT NOT NULL,
+    screen_id       TEXT,
+    feature_id      TEXT,
+    feature_name    TEXT,
+    module          TEXT,
+    kms_module      TEXT,
+    data_template   TEXT,
+    resolved_via    TEXT,
+    fields_source   TEXT,
+    fields          JSONB NOT NULL DEFAULT '[]',
+    apm_ready       BOOLEAN NOT NULL DEFAULT FALSE,
+    version_no      INT NOT NULL,
+    is_current      BOOLEAN NOT NULL DEFAULT FALSE,
+    row_count       INT NOT NULL DEFAULT 0,
+    status          TEXT NOT NULL DEFAULT 'ok',
+    created_run_id  BIGINT REFERENCES dd_runs(id) ON DELETE SET NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (screen_key, version_no)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_dd_screen_versions_current ON dd_screen_versions (screen_key) WHERE is_current;
+CREATE INDEX IF NOT EXISTS ix_dd_screen_versions_screen ON dd_screen_versions (screen_key, is_current);
+
+-- What a generation event did to a screen. Before schema v2 this was "the screens inside a version".
 CREATE TABLE IF NOT EXISTS dd_run_screens (
     id             BIGSERIAL PRIMARY KEY,
     run_id         BIGINT NOT NULL REFERENCES dd_runs(id) ON DELETE CASCADE,
@@ -82,8 +123,13 @@ CREATE TABLE IF NOT EXISTS dd_run_screens (
     row_count      INT NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS ix_dd_run_screens_run ON dd_run_screens(run_id);
+ALTER TABLE dd_run_screens ADD COLUMN IF NOT EXISTS screen_version_id BIGINT REFERENCES dd_screen_versions(id) ON DELETE SET NULL;
+ALTER TABLE dd_run_screens ADD COLUMN IF NOT EXISTS action            TEXT;   -- new_version | appended | failed | reused
+ALTER TABLE dd_run_screens ADD COLUMN IF NOT EXISTS rows_added        INT NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS ix_dd_run_screens_version ON dd_run_screens (screen_version_id);
 
--- Every generated row, tagged with its screen and version; the values are one JSONB block
+-- Every generated row, tagged with its screen version; the values are one JSONB block.
+-- run_id is the generation event that ADDED the row (that is what marks "new in the last add").
 CREATE TABLE IF NOT EXISTS dd_rows (
     id             BIGSERIAL PRIMARY KEY,
     run_screen_id  BIGINT NOT NULL REFERENCES dd_run_screens(id) ON DELETE CASCADE,
@@ -96,9 +142,17 @@ CREATE TABLE IF NOT EXISTS dd_rows (
 );
 CREATE INDEX IF NOT EXISTS ix_dd_rows_screen ON dd_rows(screen, run_id);
 CREATE INDEX IF NOT EXISTS ix_dd_rows_data ON dd_rows USING GIN (data);
+ALTER TABLE dd_rows ADD COLUMN IF NOT EXISTS screen_version_id BIGINT REFERENCES dd_screen_versions(id) ON DELETE CASCADE;
+CREATE INDEX IF NOT EXISTS ix_dd_rows_version ON dd_rows (screen_version_id, row_index);
 
 INSERT INTO dd_schema_version (version) VALUES (1) ON CONFLICT DO NOTHING;
 """
+
+
+def screen_key(screen_id: str | None, screen_name: str | None) -> str:
+    """The identity of a screen inside a profile database: its KMS screen id, else its name; always upper case.
+    (Display names are not unique across modules, which is why the id comes first.)"""
+    return (str(screen_id or "").strip() or str(screen_name or "").strip()).upper() or "UNKNOWN"
 
 
 # ── naming ────────────────────────────────────────────────────────────────────
@@ -143,12 +197,136 @@ async def database_exists(name: str) -> bool:
         await conn.close()
 
 
+_REUSED_RE = re.compile(r"^Reused from v(\d+)")
+
+# Databases this process has already brought to the current schema (checked once per process, see ensure_migrated).
+_migrated: set[str] = set()
+
+
+async def _migrate_v1_to_v2(conn: asyncpg.Connection, name: str) -> None:
+    """Turn the old model (a profile-wide version v1, v2, ... holding the screens of one Generate) into the new one
+    (every screen has its own versions). Nothing is deleted:
+
+      - every old run becomes a generation event (seq_no = its old version number);
+      - every screen stored in a run becomes a screen version, numbered per screen in the order of the old runs;
+      - a screen that an old run only REUSED (a parent copied in, message 'Reused from vN') is linked to the screen
+        version it came from instead of becoming a duplicate version; its copied rows stay where they were, just not
+        attached to any screen version, so old downloads of that run are unchanged;
+      - the latest version of each screen becomes its current version.
+
+    Runs inside the caller's transaction and uses plain SQL only (this connection has no JSONB codec)."""
+    await conn.execute("UPDATE dd_runs SET seq_no = version_no WHERE seq_no IS NULL")
+    runs = await conn.fetch("SELECT id, version_no FROM dd_runs ORDER BY version_no, id")
+    if not runs:
+        logger.info("profile_db: %s upgraded to schema v2 (no data to convert)", name)
+        return
+
+    rows_before = int(await conn.fetchval("SELECT COUNT(*) FROM dd_rows") or 0)
+    made: dict[tuple[int, str], int] = {}   # (old version number, screen key) -> screen version id
+    n_versions = n_reused = n_failed = 0
+
+    for run in runs:
+        links = await conn.fetch(
+            "SELECT id, screen, screen_id, status, message FROM dd_run_screens WHERE run_id = $1 ORDER BY id", run["id"]
+        )
+        for s in links:
+            key = screen_key(s["screen_id"], s["screen"])
+            if s["status"] != "ok":
+                await conn.execute("UPDATE dd_run_screens SET action = 'failed', rows_added = 0 WHERE id = $1", s["id"])
+                n_failed += 1
+                continue
+
+            m = _REUSED_RE.match(s["message"] or "")
+            source_id = made.get((int(m.group(1)), key)) if m else None
+            if source_id is not None:
+                await conn.execute(
+                    "UPDATE dd_run_screens SET action = 'reused', screen_version_id = $2, rows_added = 0 WHERE id = $1",
+                    s["id"], source_id,
+                )
+                made[(run["version_no"], key)] = source_id
+                n_reused += 1
+                continue
+
+            version_no = await conn.fetchval(
+                "SELECT COALESCE(MAX(version_no), 0) + 1 FROM dd_screen_versions WHERE screen_key = $1", key
+            )
+            sv_id = await conn.fetchval(
+                """
+                INSERT INTO dd_screen_versions (screen_key, screen, screen_id, feature_id, feature_name, module, kms_module,
+                                                data_template, resolved_via, fields_source, fields, apm_ready, version_no,
+                                                is_current, row_count, status, created_run_id, created_at, updated_at)
+                SELECT $1, s.screen, s.screen_id, s.feature_id, s.feature_name, s.module, s.kms_module,
+                       s.data_template, s.resolved_via, s.fields_source, s.fields, s.apm_ready, $2,
+                       FALSE, (SELECT COUNT(*) FROM dd_rows x WHERE x.run_screen_id = s.id), 'ok', s.run_id,
+                       COALESCE(r.started_at, NOW()), COALESCE(r.finished_at, r.started_at, NOW())
+                FROM dd_run_screens s JOIN dd_runs r ON r.id = s.run_id
+                WHERE s.id = $3
+                RETURNING id
+                """,
+                key, version_no, s["id"],
+            )
+            await conn.execute(
+                "UPDATE dd_run_screens SET action = 'new_version', screen_version_id = $2, "
+                "rows_added = (SELECT COUNT(*) FROM dd_rows WHERE run_screen_id = $1) WHERE id = $1",
+                s["id"], sv_id,
+            )
+            await conn.execute("UPDATE dd_rows SET screen_version_id = $2 WHERE run_screen_id = $1", s["id"], sv_id)
+            made[(run["version_no"], key)] = sv_id
+            n_versions += 1
+
+    # the latest version of every screen is its current one
+    await conn.execute(
+        """
+        UPDATE dd_screen_versions v SET is_current = TRUE
+        FROM (SELECT screen_key, MAX(version_no) AS mv FROM dd_screen_versions GROUP BY screen_key) m
+        WHERE v.screen_key = m.screen_key AND v.version_no = m.mv
+        """
+    )
+
+    # verify before committing: nothing may be lost or counted twice
+    rows_after = int(await conn.fetchval("SELECT COUNT(*) FROM dd_rows") or 0)
+    attached = int(await conn.fetchval("SELECT COUNT(*) FROM dd_rows WHERE screen_version_id IS NOT NULL") or 0)
+    counted = int(await conn.fetchval("SELECT COALESCE(SUM(row_count), 0) FROM dd_screen_versions") or 0)
+    unattached = rows_after - attached
+    logger.info(
+        "profile_db: %s upgraded to schema v2: %d generation event(s), %d screen version(s) created, %d reused link(s), "
+        "%d failed link(s); rows before=%d after=%d, attached to a version=%d, copies of reused parents left in place=%d",
+        name, len(runs), n_versions, n_reused, n_failed, rows_before, rows_after, attached, unattached,
+    )
+    if rows_before != rows_after or attached != counted:
+        raise RuntimeError(
+            f"Migration check failed for {name}: rows before={rows_before}, after={rows_after}, "
+            f"attached={attached}, counted in versions={counted}. Nothing was changed."
+        )
+
+
 async def _migrate(name: str) -> None:
+    """Create or upgrade the tables of one profile database, in one transaction (all or nothing)."""
     conn = await asyncpg.connect(**connection_kwargs(name), timeout=15)
     try:
-        await conn.execute(PROFILE_DB_DDL)
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", _MIGRATION_LOCK_KEY)
+            await conn.execute(PROFILE_DB_DDL)
+            done = await conn.fetchval("SELECT 1 FROM dd_schema_version WHERE version = $1", SCHEMA_VERSION)
+            if not done:
+                await _migrate_v1_to_v2(conn, name)
+                await conn.execute(
+                    "INSERT INTO dd_schema_version (version) VALUES ($1) ON CONFLICT DO NOTHING", SCHEMA_VERSION
+                )
     finally:
         await conn.close()
+
+
+async def ensure_migrated(name: str) -> None:
+    """Bring one existing profile database up to the current schema, once per process. Cheap afterwards."""
+    _checked(name)
+    if name in _migrated:
+        return
+    async with _lock_for(name):
+        if name in _migrated:
+            return
+        await _migrate(name)
+        _migrated.add(name)
 
 
 async def create_database(name: str) -> bool:
@@ -168,6 +346,7 @@ async def create_database(name: str) -> bool:
         finally:
             await conn.close()
         await _migrate(name)
+        _migrated.add(name)
         return created
 
 
@@ -175,6 +354,7 @@ async def drop_database(name: str) -> bool:
     """Drop the profile database. Returns True if it is gone afterwards."""
     async with _lock_for(name):
         await close_profile_pool(name)
+        _migrated.discard(name)
         conn = await _admin_connection()
         try:
             try:
@@ -212,12 +392,19 @@ async def get_profile_pool(name: str) -> asyncpg.Pool:
     if pool is not None:
         _pools.move_to_end(name)
         return pool
+    # A database created before per-screen versions is upgraded here, the first time it is opened.
+    await ensure_migrated(name)
     pool = await asyncpg.create_pool(
         **connection_kwargs(name),
         min_size=0, max_size=POOL_MAX_SIZE,
         max_inactive_connection_lifetime=60,
         init=_init_connection,
     )
+    existing = _pools.get(name)
+    if existing is not None:  # another request opened it while this one was waiting
+        await pool.close()
+        _pools.move_to_end(name)
+        return existing
     _pools[name] = pool
     while len(_pools) > MAX_OPEN_POOLS:
         old_name, old_pool = _pools.popitem(last=False)
@@ -273,7 +460,8 @@ async def ensure_profile_db(profile_id: str) -> dict:
 
 
 async def backfill_profile_dbs() -> None:
-    """On startup: give every profile that has no ready database one, and report leftover databases."""
+    """On startup: give every profile that has no ready database one, upgrade the ready ones to the current schema,
+    and report leftover databases."""
     try:
         pool = get_pool()
         async with pool.acquire() as conn:
@@ -283,6 +471,11 @@ async def backfill_profile_dbs() -> None:
             if r["db_status"] != "ready":
                 logger.info("profile_db: backfill for profile %s (status=%s)", r["id"], r["db_status"])
                 await ensure_profile_db(r["id"])
+            else:
+                try:
+                    await ensure_migrated(r["db_name"] or db_name_for(r["id"]))
+                except Exception:  # noqa: BLE001 -- one broken database must not stop the others
+                    logger.exception("profile_db: could not upgrade the database of profile %s", r["id"])
         orphans = [d for d in await list_profile_databases() if d not in known]
         if orphans:
             logger.warning("profile_db: databases with no profile (not dropped automatically): %s", orphans)

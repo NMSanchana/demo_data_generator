@@ -23,10 +23,10 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, model_validator
 
 
-# How a run is meant to work:
-#   full    -> every screen that applies to the profile; creates a new version
-#   partial -> only the screens the user picked; creates a new version
-#   add     -> adds rows to the profile's current version (same screen -> more rows, new screen -> new entry)
+# How a run is meant to work (versions are PER SCREEN, see service/run_store.py):
+#   full    -> every screen that applies to the profile; each generated screen gets its next version (v1, v2, ...)
+#   partial -> only the screens the user picked; each generated screen gets its next version
+#   add     -> adds the new rows to each screen's CURRENT version (no new version number); a screen with no data yet gets v1
 GenerationMode = Literal["full", "partial", "add"]
 
 
@@ -45,9 +45,9 @@ class ProfileMeta(BaseModel):
     target_id:       str | None = None
     target_name:     str | None = None
     top_up:  bool = Field(
-        False, description="'Top up an existing dataset instead of regenerating'. "
-                            "The run is appended to the profile's current stored version "
-                            "instead of creating a new one (see service/run_store.py). "
+        False, description="'Add rows to the existing data instead of creating a new version'. "
+                            "The rows are appended to each screen's current version "
+                            "(see service/run_store.py). "
                             "Kept for older clients; it is always in step with mode ('add')."
     )
     mode: GenerationMode | None = Field(
@@ -134,16 +134,32 @@ class ScreenResult(BaseModel):
         default_factory=list, description="Plain-language notes on how this screen used (or could not use) its parent screens' data"
     )
     reused:                 bool = Field(False, description="True when this screen was not generated: its rows were already in the profile database and were reused")
-    reused_from_version:    int | None = Field(None, description="The stored version the reused rows came from")
+    reused_from_version:    int | None = Field(None, description="The version of this screen the reused rows came from")
+
+
+class StorageScreen(BaseModel):
+    """What a run did to one screen when it was stored."""
+    screen:      str
+    screen_key:  str | None = None
+    screen_id:   str | None = None
+    action:      Literal["new_version", "appended", "failed", "reused"]
+    version_no:  int | None = Field(None, description="The screen's version this run created or added to (None when it failed)")
+    rows_added:  int = 0
+    total_rows:  int | None = Field(None, description="Rows in that version after this run")
+    message:     str | None = None
 
 
 class StorageInfo(BaseModel):
     """What happened when this run was stored in the profile's own database."""
     saved:        bool = False
-    version_no:   int | None = None
+    seq_no:       int | None = Field(None, description="The generation number of this run in the profile (#1, #2, ...)")
+    version_no:   int | None = Field(None, description="Same as seq_no; kept for older clients (versions are per screen now)")
     run_id:       int | None = None
-    appended:     bool = Field(False, description="True when 'top up' added to the current version instead of creating a new one")
+    status:       str | None = Field(None, description="completed | partial | failed | empty")
+    mode:         str | None = None
+    appended:     bool = Field(False, description="True when 'add rows' added rows to at least one existing screen version")
     rows_saved:   int = 0
+    screens:      list[StorageScreen] = Field(default_factory=list, description="Per screen: new version / rows added / failed / reused")
     db_name:      str | None = None
     error:        str | None = None
 
@@ -247,7 +263,7 @@ class SaveRowResponse(BaseModel):
 # ---------------------------------------------------------------------
 
 class PlanRequest(BaseModel):
-    profile_id: str | None = Field(None, description="Used to find parent data already stored in the profile's current version")
+    profile_id: str | None = Field(None, description="Used to find parent data already stored in the profile (the current version of each screen)")
     features: list[ResolvedFeature] = Field(..., min_length=1)
     auto_add_parents: bool = True
 
@@ -265,7 +281,7 @@ class PlannedScreen(BaseModel):
     name:      str
     auto_added: bool = False
     rows:      int | None = Field(None, description="For a reused screen: how many rows are already stored")
-    version:   int | None = Field(None, description="For a reused screen: the stored version the rows are in")
+    version:   int | None = Field(None, description="For a reused screen: the version of that screen the rows are in")
 
 
 class PlanResponse(BaseModel):
@@ -274,3 +290,34 @@ class PlanResponse(BaseModel):
     auto_added: list[PlannedScreen] = []
     reused:   list[PlannedScreen] = Field(default_factory=list, description="Related screens whose data is already in the profile database and will be reused")
     unresolved: list[str] = Field(default_factory=list, description="Requested screens KMS does not know (they cannot be planned)")
+
+# ---------------------------------------------------------------------
+# GetPlanPreview -- what Generate will do to EACH screen (new version / add rows), before anything is generated
+# ---------------------------------------------------------------------
+
+class PlanPreviewRequest(BaseModel):
+    profile_id: str = Field(..., description="The profile whose stored data is looked at")
+    mode: GenerationMode = Field("partial", description="full | partial (new version of each screen) or add (add rows to each screen's current version)")
+    features: list[ResolvedFeature] = Field(..., min_length=1)
+    row_count: int | None = Field(None, ge=1, le=100, description="Default rows per screen (20 when empty); a feature's own row_count overrides it")
+    auto_add_parents: bool = True
+
+
+class PlanPreviewScreen(BaseModel):
+    screen_id:       str
+    name:            str
+    auto_added:      bool = Field(False, description="Not selected, but generated first because a selected screen needs it")
+    action:          Literal["new_version", "add_rows", "first_version", "reuse"]
+    current_version: int | None = Field(None, description="The screen's current version now (None = no data yet)")
+    current_rows:    int = 0
+    target_version:  int | None = Field(None, description="The version that will be created, or added to (None for a reused screen)")
+    rows_to_add:     int = 0
+    rows_after:      int = 0
+    text:            str = Field(..., description="One plain sentence, e.g. 'Customer: currently v2, 120 rows \u2192 will create v3'")
+
+
+class PlanPreviewResponse(BaseModel):
+    mode:        str
+    screens:     list[PlanPreviewScreen] = Field(default_factory=list, description="Every screen of the run, parents first, then what will happen to it")
+    notices:     list[PlanNotice] = Field(default_factory=list, description="Same notices as /plan (related screens)")
+    unresolved:  list[str] = Field(default_factory=list, description="Requested screens KMS does not know (they cannot be generated)")

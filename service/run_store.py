@@ -1,12 +1,25 @@
 """
-Stores each Generate as a VERSION in the profile's own database (service/profile_db.py).
+Stores generated data in the profile's own database (service/profile_db.py), with versions PER SCREEN.
 
-  - a normal Generate creates the next version (v1, v2, ...) and marks it current;
-  - "Top up" appends to the current version instead (same screen -> more rows, new screen -> new entry);
-  - screens that failed are stored too (status 'error' + message), so history shows what happened.
+The model
+  - Every screen of a profile has its own versions: v1, v2, v3 ... Exactly one is the screen's CURRENT version.
+  - The profile's current data = the current version of every screen. A screen generated in an earlier run is never
+    lost when a later run only generates other screens.
+  - "New version" (mode full / partial): each generated screen gets the next version number of THAT screen, which
+    becomes its current version. The older versions stay.
+  - "Add rows" (mode add): the new rows are appended to the screen's current version. No new version number; the
+    version's row count goes up. A screen with no data yet gets v1.
+  - One click on Generate is one generation event (a row in dd_runs, numbered #1, #2 ... per profile). For each screen
+    the event records what it did (dd_run_screens.action): new_version | appended | failed | reused.
+  - Parents that were only reused are not copied; the event just points at their current version.
+  - dd_rows.run_id is the event that ADDED the row, so "new in the last add" can be shown.
 
-Storing is best effort: generation must never fail because storage did. save_run() never raises; it returns a
-small dict describing what happened, which /generate passes back to the UI.
+Storing is best effort: generation must never fail because storage did. save_run() never raises; it returns a small
+dict describing what happened, which /generate passes back to the UI.
+
+After the profile database is written, the event and the profile's summary numbers are mirrored into the main
+database (ddpa_generation_log, ddpa_profile_stats) together with a change-history entry (service/stats_service.py).
+The two databases cannot share a transaction; if the mirror fails the data is safe and the next startup repairs it.
 """
 
 import json
@@ -15,115 +28,191 @@ from datetime import datetime, timezone
 
 import asyncpg
 
-from service import profile_db, profiles_service
-from service.postgres_client import get_pool
+from service import audit_service, profile_db, profiles_service, stats_service
+from service.profile_db import screen_key
 
 logger = logging.getLogger(__name__)
 
-_ADVISORY_LOCK_KEY = 7_411_001  # serialises version numbering within one profile database
+_ADVISORY_LOCK_KEY = 7_411_001  # serialises version numbering and appending within one profile database
+
+DEFAULT_ROW_SAMPLE = 30
+MAX_IDENTIFIER_VALUES = 100_000
+
+
+def _as_json(v):
+    return json.loads(v) if isinstance(v, (str, bytes)) else v
+
+
+def _key_of(r) -> str:
+    return screen_key(r.screen_id, r.screen)
+
+
+# ══ writing ═══════════════════════════════════════════════════════════════════
+
+_LINK_SQL = """
+INSERT INTO dd_run_screens (run_id, feature_id, feature_name, data_template, screen, screen_id, module, kms_module,
+                            resolved_via, fields_source, fields, status, message, apm_ready, row_count,
+                            screen_version_id, action, rows_added)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,$16,$17,$18)
+RETURNING id
+"""
+
+
+async def _link(conn: asyncpg.Connection, run_id: int, r, screen_version_id: int | None, action: str,
+                status: str, message: str | None, rows_added: int) -> int:
+    """Record what the event did to one screen."""
+    return await conn.fetchval(
+        _LINK_SQL,
+        run_id, r.feature_id, r.feature_name, r.data_template, r.screen, r.screen_id, r.module, r.kms_module,
+        r.resolved_via, r.fields_source, r.fields or [], status, message, bool(r.apm_ready), rows_added,
+        screen_version_id, action, rows_added,
+    )
+
+
+async def _insert_rows(conn: asyncpg.Connection, run_screen_id: int, run_id: int, screen: str,
+                       screen_version_id: int, start_index: int, rows: list[dict]) -> None:
+    await conn.executemany(
+        "INSERT INTO dd_rows (run_screen_id, run_id, screen, row_index, data, screen_version_id) "
+        "VALUES ($1, $2, $3, $4, $5::jsonb, $6)",
+        [(run_screen_id, run_id, screen, start_index + i, row, screen_version_id) for i, row in enumerate(rows)],
+    )
 
 
 async def _save(conn: asyncpg.Connection, meta: dict, results: list) -> dict:
+    mode = meta.get("mode") or ("add" if meta.get("top_up") else "partial")
+    add_mode = mode == "add"
+
     async with conn.transaction():
         await conn.execute("SELECT pg_advisory_xact_lock($1)", _ADVISORY_LOCK_KEY)
 
-        current = None
-        if meta.get("top_up"):
-            current = await conn.fetchrow(
-                "SELECT id, version_no FROM dd_runs WHERE is_current ORDER BY version_no DESC LIMIT 1"
-            )
+        seq_no = await conn.fetchval(
+            "SELECT GREATEST(COALESCE(MAX(seq_no), 0), COALESCE(MAX(version_no), 0)) + 1 FROM dd_runs"
+        )
+        run_id = await conn.fetchval(
+            """
+            INSERT INTO dd_runs (version_no, seq_no, status, is_current, top_up, domain, subdomain, geography,
+                                 resolved_geography, catalog_version, mode, seed, target_id, target_name,
+                                 row_count_requested, params, finished_at)
+            VALUES ($1, $1, 'completed', FALSE, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, NOW())
+            RETURNING id
+            """,
+            seq_no, add_mode, meta.get("domain"), meta.get("subdomain"), meta.get("geography"),
+            meta.get("resolved_geography"), meta.get("catalog_version"), mode, meta.get("seed"),
+            meta.get("target_id"), meta.get("target_name"), meta.get("row_count"),
+            {
+                "features": [r.feature_id for r in results if r.feature_id],
+                # Real wall-clock time of the request. started_at/finished_at cannot show this: both come from
+                # NOW(), which Postgres freezes at the start of the transaction.
+                "duration_seconds": meta.get("duration_seconds"),
+                "logs": meta.get("logs") or [],
+            },
+        )
 
-        appended = current is not None
-        if appended:
-            run_id, version_no = current["id"], current["version_no"]
-            # A top-up adds its own generation time to the version's total (only when that version has one).
-            await conn.execute(
-                """
-                UPDATE dd_runs
-                SET finished_at = NOW(),
-                    params = CASE WHEN params ? 'duration_seconds'
-                                  THEN jsonb_set(params, '{duration_seconds}',
-                                                 to_jsonb((params->>'duration_seconds')::float + $2::float))
-                                  ELSE params END
-                WHERE id = $1
-                """,
-                run_id, float(meta.get("duration_seconds") or 0),
-            )
-            if meta.get("logs"):  # a top-up keeps the earlier logs and adds its own
-                await conn.execute(
-                    "UPDATE dd_runs SET params = jsonb_set(params, '{logs}', COALESCE(params->'logs', '[]'::jsonb) || $2::jsonb) WHERE id = $1",
-                    run_id, meta["logs"],
-                )
-        else:
-            version_no = (await conn.fetchval("SELECT COALESCE(MAX(version_no), 0) + 1 FROM dd_runs")) or 1
-            await conn.execute("UPDATE dd_runs SET is_current = FALSE WHERE is_current")
-            run_id = await conn.fetchval(
-                """
-                INSERT INTO dd_runs (version_no, status, is_current, top_up, domain, subdomain, geography,
-                                     resolved_geography, catalog_version, mode, seed, target_id, target_name,
-                                     row_count_requested, params, finished_at)
-                VALUES ($1, 'completed', TRUE, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, NOW())
-                RETURNING id
-                """,
-                version_no, bool(meta.get("top_up")), meta.get("domain"), meta.get("subdomain"), meta.get("geography"),
-                meta.get("resolved_geography"), meta.get("catalog_version"), meta.get("mode"), meta.get("seed"),
-                meta.get("target_id"), meta.get("target_name"), meta.get("row_count"),
-                {
-                    "features": [r.feature_id for r in results if r.feature_id],
-                    # Real wall-clock time of the request. started_at/finished_at cannot show this: both come from
-                    # NOW(), which Postgres freezes at the start of the transaction.
-                    "duration_seconds": meta.get("duration_seconds"),
-                    "logs": meta.get("logs") or [],
-                },
-            )
-
+        touched: dict[str, dict] = {}   # screen key -> the version this event created or added to
+        outcomes: list[dict] = []
         rows_saved = 0
-        for r in results:
-            rows = r.rows or []
-            screen_row = None
-            if appended and r.status == "ok":
-                screen_row = await conn.fetchrow(
-                    "SELECT id, row_count FROM dd_run_screens WHERE run_id = $1 AND screen = $2 AND status = 'ok' LIMIT 1",
-                    run_id, r.screen,
-                )
 
-            if screen_row is not None:
-                run_screen_id = screen_row["id"]
-                start_index = (await conn.fetchval(
-                    "SELECT COALESCE(MAX(row_index), -1) + 1 FROM dd_rows WHERE run_screen_id = $1", run_screen_id
-                )) or 0
-                await conn.execute(
-                    "UPDATE dd_run_screens SET row_count = row_count + $2, fields = $3::jsonb WHERE id = $1",
-                    run_screen_id, len(rows), r.fields or [],
+        for r in results:
+            key = _key_of(r)
+            rows = r.rows or []
+            base = {"screen": r.screen, "screen_key": key, "screen_id": r.screen_id}
+
+            # 1. a parent that was only reused: point at its current version, copy nothing
+            if r.reused:
+                cur = await conn.fetchrow(
+                    "SELECT id, version_no, row_count FROM dd_screen_versions WHERE screen_key = $1 AND is_current", key
                 )
+                if cur is None:
+                    logger.warning("run_store: reused screen %s has no stored version; not recorded", r.screen)
+                    continue
+                await _link(conn, run_id, r, cur["id"], "reused", "ok", r.message, 0)
+                outcomes.append({**base, "action": "reused", "version_no": cur["version_no"], "rows_added": 0,
+                                 "total_rows": cur["row_count"], "message": r.message})
+                continue
+
+            # 2. a screen that failed, or produced nothing: recorded, but no version is created and the last good
+            #    version (if any) stays current
+            if r.status != "ok" or not rows:
+                message = r.message if r.status != "ok" else "No rows were produced, so nothing was stored for this screen."
+                await _link(conn, run_id, r, None, "failed", "error", message, 0)
+                outcomes.append({**base, "action": "failed", "version_no": None, "rows_added": 0,
+                                 "total_rows": None, "message": message})
+                continue
+
+            # 3. generated rows: append to the current version ("add rows"), or create the next version
+            target = touched.get(key)           # the same screen twice in one event: the second one adds to the first
+            if target is None and add_mode:
+                cur = await conn.fetchrow(
+                    "SELECT id, version_no FROM dd_screen_versions WHERE screen_key = $1 AND is_current", key
+                )
+                if cur is not None:
+                    target = {"id": cur["id"], "version_no": cur["version_no"]}
+
+            if target is not None:
+                sv_id, version_no = target["id"], target["version_no"]
+                start_index = (await conn.fetchval(
+                    "SELECT COALESCE(MAX(row_index), -1) + 1 FROM dd_rows WHERE screen_version_id = $1", sv_id
+                )) or 0
+                run_screen_id = await _link(conn, run_id, r, sv_id, "appended", "ok", r.message, len(rows))
+                total_rows = await conn.fetchval(
+                    "UPDATE dd_screen_versions SET row_count = row_count + $2, fields = $3::jsonb, apm_ready = $4, "
+                    "updated_at = NOW() WHERE id = $1 RETURNING row_count",
+                    sv_id, len(rows), r.fields or [], bool(r.apm_ready),
+                )
+                action = "appended"
             else:
-                start_index = 0
-                run_screen_id = await conn.fetchval(
+                version_no = await conn.fetchval(
+                    "SELECT COALESCE(MAX(version_no), 0) + 1 FROM dd_screen_versions WHERE screen_key = $1", key
+                )
+                await conn.execute(
+                    "UPDATE dd_screen_versions SET is_current = FALSE WHERE screen_key = $1 AND is_current", key
+                )
+                sv_id = await conn.fetchval(
                     """
-                    INSERT INTO dd_run_screens (run_id, feature_id, feature_name, data_template, screen, screen_id, module,
-                                                kms_module, resolved_via, fields_source, fields, status, message, apm_ready, row_count)
-                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15)
+                    INSERT INTO dd_screen_versions (screen_key, screen, screen_id, feature_id, feature_name, module,
+                                                    kms_module, data_template, resolved_via, fields_source, fields,
+                                                    apm_ready, version_no, is_current, row_count, status, created_run_id)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,TRUE,$14,'ok',$15)
                     RETURNING id
                     """,
-                    run_id, r.feature_id, r.feature_name, r.data_template, r.screen, r.screen_id, r.module,
-                    r.kms_module, r.resolved_via, r.fields_source, r.fields or [], r.status, r.message,
-                    bool(r.apm_ready), len(rows),
+                    key, r.screen, r.screen_id, r.feature_id, r.feature_name, r.module, r.kms_module, r.data_template,
+                    r.resolved_via, r.fields_source, r.fields or [], bool(r.apm_ready), version_no, len(rows), run_id,
                 )
+                run_screen_id = await _link(conn, run_id, r, sv_id, "new_version", "ok", r.message, len(rows))
+                start_index, total_rows, action = 0, len(rows), "new_version"
+                target = {"id": sv_id, "version_no": version_no}
 
-            if rows:
-                await conn.executemany(
-                    "INSERT INTO dd_rows (run_screen_id, run_id, screen, row_index, data) VALUES ($1, $2, $3, $4, $5::jsonb)",
-                    [(run_screen_id, run_id, r.screen, start_index + i, row) for i, row in enumerate(rows)],
-                )
-                rows_saved += len(rows)
+            await _insert_rows(conn, run_screen_id, run_id, r.screen, sv_id, start_index, rows)
+            rows_saved += len(rows)
+            touched[key] = target
+            outcomes.append({**base, "action": action, "version_no": version_no, "rows_added": len(rows),
+                             "total_rows": total_rows, "message": r.message})
 
-    return {"run_id": run_id, "version_no": version_no, "appended": appended, "rows_saved": rows_saved}
+        n_ok = sum(1 for o in outcomes if o["action"] in ("new_version", "appended"))
+        n_failed = sum(1 for o in outcomes if o["action"] == "failed")
+        status = stats_service.outcome(n_ok, n_failed)
+        await conn.execute("UPDATE dd_runs SET status = $2 WHERE id = $1", run_id, status)
+
+    return {
+        "run_id": run_id,
+        "seq_no": seq_no,
+        "version_no": seq_no,   # older clients show this as "Stored as vN": it is the generation number now
+        "status": status,
+        "mode": mode,
+        "appended": any(o["action"] == "appended" for o in outcomes),
+        "rows_saved": rows_saved,
+        "screens": outcomes,
+    }
 
 
 async def save_run(profile_id: str, meta: dict, results: list) -> dict:
     """Persist one /generate outcome. Never raises. Returns
-    {"saved": bool, "version_no", "run_id", "appended", "rows_saved", "db_name", "error"}."""
-    info: dict = {"saved": False, "version_no": None, "run_id": None, "appended": False, "rows_saved": 0, "db_name": None, "error": None}
+    {"saved", "seq_no", "version_no", "run_id", "status", "mode", "appended", "rows_saved", "screens", "db_name", "error"}
+    where "screens" lists, per screen, {screen, screen_key, screen_id, action, version_no, rows_added, total_rows, message}."""
+    info: dict = {
+        "saved": False, "seq_no": None, "version_no": None, "run_id": None, "appended": False,
+        "rows_saved": 0, "screens": [], "db_name": None, "error": None,
+    }
     try:
         profile = await profiles_service.get_profile(profile_id)
         if profile is None:
@@ -155,21 +244,23 @@ async def save_run(profile_id: str, meta: dict, results: list) -> dict:
 
         info.update(saved)
         info["saved"] = True
-
-        cp = get_pool()
-        async with cp.acquire() as conn:
-            await conn.execute("UPDATE ddpa_profiles SET current_version = $2 WHERE id = $1", profile_id, saved["version_no"])
-        logger.info("run_store: profile %s -> v%s (%s rows, appended=%s) in %s",
-                    profile_id, saved["version_no"], saved["rows_saved"], saved["appended"], db_name)
+        logger.info("run_store: profile %s -> generation #%s (%s row(s), mode=%s) in %s",
+                    profile_id, saved["seq_no"], saved["rows_saved"], saved["mode"], db_name)
     except Exception as e:  # noqa: BLE001
         logger.exception("run_store: could not store the run for profile %s", profile_id)
         info["error"] = f"{type(e).__name__}: {e}"[:400]
+        return info
+
+    # The data is safe. Mirror the event and the profile's numbers into the main database (best effort).
+    try:
+        await stats_service.sync_profile(profile_id, [info["run_id"]], audit_new=True)
+    except Exception:  # noqa: BLE001
+        logger.exception("run_store: stored generation #%s of profile %s but could not mirror it into the main "
+                         "database; the next startup repairs it", info.get("seq_no"), profile_id)
     return info
 
 
-def _as_json(v):
-    return json.loads(v) if isinstance(v, (str, bytes)) else v
-
+# ══ reading: parent reuse (shapes unchanged, now per screen) ══════════════════
 
 async def _profile_pool(profile_id: str):
     profile = await profiles_service.get_profile(profile_id)
@@ -179,20 +270,17 @@ async def _profile_pool(profile_id: str):
 
 
 async def stored_screen_info(profile_id: str) -> dict[str, dict]:
-    """{SCREEN_ID (upper-case): {"version_no", "row_count"}} for every screen that already has rows in the profile's
-    CURRENT version. Used by relationship-based generation to reuse parent data instead of generating it again,
-    and by the "Checks before you generate" list to say how many rows will be reused. Never raises."""
+    """{SCREEN_ID (upper-case): {"version_no", "row_count"}} for every screen that has rows in its CURRENT version.
+    Used by relationship-based generation to reuse parent data instead of generating it again, and by the
+    "Checks before you generate" list to say how many rows will be reused. Never raises."""
     try:
         pool = await _profile_pool(profile_id)
         if pool is None:
             return {}
         async with pool.acquire() as conn:
             found = await conn.fetch(
-                """
-                SELECT UPPER(s.screen_id) AS sid, r.version_no, s.row_count
-                FROM dd_run_screens s JOIN dd_runs r ON r.id = s.run_id
-                WHERE r.is_current AND s.status = 'ok' AND s.row_count > 0 AND s.screen_id IS NOT NULL
-                """
+                "SELECT UPPER(screen_id) AS sid, version_no, row_count FROM dd_screen_versions "
+                "WHERE is_current AND row_count > 0 AND screen_id IS NOT NULL"
             )
         return {r["sid"]: {"version_no": r["version_no"], "row_count": int(r["row_count"] or 0)} for r in found}
     except Exception:  # noqa: BLE001
@@ -207,7 +295,7 @@ async def stored_screen_versions(profile_id: str) -> dict[str, int]:
 
 async def stored_screen_data(profile_id: str, screen_ids: list[str], max_rows: int = 200) -> dict[str, dict]:
     """{SCREEN_ID (upper-case): {"name", "fields", "rows", "version_no", plus the screen's stored details}} from the
-    profile's CURRENT version, for the given screens (at most max_rows rows each). Never raises."""
+    CURRENT version of each given screen (at most max_rows rows each). Never raises."""
     out: dict[str, dict] = {}
     ids = sorted({str(i).upper() for i in screen_ids if i})
     if not ids:
@@ -219,16 +307,16 @@ async def stored_screen_data(profile_id: str, screen_ids: list[str], max_rows: i
         async with pool.acquire() as conn:
             screens = await conn.fetch(
                 """
-                SELECT s.id, UPPER(s.screen_id) AS sid, s.screen_id, s.screen, s.fields, s.feature_id, s.feature_name,
-                       s.data_template, s.module, s.kms_module, s.resolved_via, s.fields_source, s.apm_ready, r.version_no
-                FROM dd_run_screens s JOIN dd_runs r ON r.id = s.run_id
-                WHERE r.is_current AND s.status = 'ok' AND s.row_count > 0 AND UPPER(s.screen_id) = ANY($1::text[])
+                SELECT id, UPPER(screen_id) AS sid, screen_id, screen, fields, feature_id, feature_name, data_template,
+                       module, kms_module, resolved_via, fields_source, apm_ready, version_no
+                FROM dd_screen_versions
+                WHERE is_current AND row_count > 0 AND UPPER(screen_id) = ANY($1::text[])
                 """,
                 ids,
             )
             for s in screens:
                 rows = await conn.fetch(
-                    "SELECT data FROM dd_rows WHERE run_screen_id = $1 ORDER BY row_index LIMIT $2", s["id"], max_rows
+                    "SELECT data FROM dd_rows WHERE screen_version_id = $1 ORDER BY row_index LIMIT $2", s["id"], max_rows
                 )
                 out[s["sid"]] = {
                     "name": s["screen"],
@@ -244,32 +332,391 @@ async def stored_screen_data(profile_id: str, screen_ids: list[str], max_rows: i
     return out
 
 
+# ══ reading: screens, versions and rows ═══════════════════════════════════════
+
+async def _find_key(conn: asyncpg.Connection, screen: str) -> str | None:
+    """Accepts a screen key, a KMS screen id or a display name; returns the screen key, or None."""
+    wanted = str(screen or "").strip().upper()
+    if not wanted:
+        return None
+    key = await conn.fetchval("SELECT screen_key FROM dd_screen_versions WHERE screen_key = $1 LIMIT 1", wanted)
+    if key:
+        return key
+    return await conn.fetchval(
+        "SELECT screen_key FROM dd_screen_versions WHERE UPPER(screen) = $1 ORDER BY is_current DESC, version_no DESC LIMIT 1",
+        wanted,
+    )
+
+
+async def get_screen_current_state(profile_id: str, screens: list[str]) -> dict[str, dict]:
+    """What each screen has right now, for the Generator's "what will happen" preview.
+    `screens`: screen keys, KMS screen ids or screen names. Returns {requested value (upper case): {...}} for the ones
+    that have a current version: {"screen_version_id", "screen_key", "screen", "version_no", "row_count",
+    "next_version_no"}. A screen that is not in the result has no data yet. Never raises."""
+    out: dict[str, dict] = {}
+    wanted = sorted({str(s).strip().upper() for s in screens if s and str(s).strip()})
+    if not wanted:
+        return out
+    try:
+        pool = await _profile_pool(profile_id)
+        if pool is None:
+            return out
+        async with pool.acquire() as conn:
+            found = await conn.fetch(
+                """
+                SELECT v.id, v.screen_key, v.screen, v.version_no, v.row_count,
+                       (SELECT MAX(x.version_no) + 1 FROM dd_screen_versions x WHERE x.screen_key = v.screen_key) AS next_version_no
+                FROM dd_screen_versions v
+                WHERE v.is_current AND (v.screen_key = ANY($1::text[]) OR UPPER(v.screen) = ANY($1::text[]))
+                """,
+                wanted,
+            )
+        for v in found:
+            state = {
+                "screen_version_id": v["id"], "screen_key": v["screen_key"], "screen": v["screen"],
+                "version_no": v["version_no"], "row_count": int(v["row_count"] or 0),
+                "next_version_no": v["next_version_no"],
+            }
+            for k in (v["screen_key"], str(v["screen"]).upper()):
+                if k in wanted and k not in out:
+                    out[k] = state
+    except Exception:  # noqa: BLE001
+        logger.exception("run_store: could not read the current state of the screens of profile %s", profile_id)
+    return out
+
+
+async def stored_screen_rows_sample(profile_id: str, screen: str, limit: int = DEFAULT_ROW_SAMPLE) -> dict | None:
+    """A bounded sample of the rows already in a screen's current version, for the generator to continue from.
+    Half the sample is the first rows, half the latest ones. Returns
+    {"rows", "total", "fields", "version_no", "screen_version_id"} or None when the screen has no data. Never raises."""
+    limit = max(1, int(limit))
+    try:
+        pool = await _profile_pool(profile_id)
+        if pool is None:
+            return None
+        async with pool.acquire() as conn:
+            key = await _find_key(conn, screen)
+            if key is None:
+                return None
+            v = await conn.fetchrow(
+                "SELECT id, version_no, row_count, fields FROM dd_screen_versions WHERE screen_key = $1 AND is_current", key
+            )
+            if v is None or not v["row_count"]:
+                return None
+            head = (limit + 1) // 2
+            tail = limit - head
+            rows = await conn.fetch(
+                """
+                SELECT data FROM (
+                    SELECT data, row_index, ROW_NUMBER() OVER (ORDER BY row_index) AS rn, COUNT(*) OVER () AS cnt
+                    FROM dd_rows WHERE screen_version_id = $1
+                ) t
+                WHERE rn <= $2 OR rn > cnt - $3
+                ORDER BY row_index
+                """,
+                v["id"], head, tail,
+            )
+        return {
+            "rows": [_as_json(r["data"]) for r in rows], "total": int(v["row_count"]),
+            "fields": _as_json(v["fields"]) or [], "version_no": v["version_no"], "screen_version_id": v["id"],
+        }
+    except Exception:  # noqa: BLE001
+        logger.exception("run_store: could not read a row sample for %s of profile %s", screen, profile_id)
+        return None
+
+
+async def used_identifier_values(profile_id: str, screen: str, field_names: list[str]) -> dict[str, list[str]]:
+    """{field name: every distinct value already used in that field} in the screen's current version, so new rows
+    never repeat an identifier. At most MAX_IDENTIFIER_VALUES per field. Never raises."""
+    out: dict[str, list[str]] = {}
+    names = [f for f in dict.fromkeys(field_names or []) if f]
+    if not names:
+        return out
+    try:
+        pool = await _profile_pool(profile_id)
+        if pool is None:
+            return out
+        async with pool.acquire() as conn:
+            key = await _find_key(conn, screen)
+            if key is None:
+                return out
+            sv_id = await conn.fetchval("SELECT id FROM dd_screen_versions WHERE screen_key = $1 AND is_current", key)
+            if sv_id is None:
+                return out
+            for name in names:
+                found = await conn.fetch(
+                    "SELECT DISTINCT data ->> $2::text AS v FROM dd_rows "
+                    "WHERE screen_version_id = $1 AND (data ->> $2::text) IS NOT NULL LIMIT $3",
+                    sv_id, name, MAX_IDENTIFIER_VALUES,
+                )
+                out[name] = [r["v"] for r in found]
+    except Exception:  # noqa: BLE001
+        logger.exception("run_store: could not read the used identifiers of %s for profile %s", screen, profile_id)
+    return out
+
+
+async def profile_overview(profile_id: str) -> dict | None:
+    """What the profile page's Overview tab shows about the stored data, or None when the profile does not exist.
+    Read live from the profile's own database (one profile, a handful of cheap queries)."""
+    profile = await profiles_service.get_profile(profile_id)
+    if profile is None:
+        return None
+    out: dict = {
+        "profile": {
+            "id": profile["id"], "name": profile["name"], "description": profile.get("description"),
+            "status": profile.get("status"), "db_name": profile.get("db_name"), "db_status": profile.get("db_status"),
+            "db_error": profile.get("db_error"), "created_at": profile.get("created_at"), "updated_at": profile.get("updated_at"),
+        },
+        "totals": {
+            "screens_with_data": 0, "total_rows": 0, "rows_all_versions": 0, "screen_versions": 0,
+            "generation_events": 0, "last_generated_at": None, "last_status": None, "last_mode": None, "last_seq_no": None,
+        },
+        "modules": [],
+    }
+    pool = await _profile_pool(profile_id)
+    if pool is None:
+        return out
+    async with pool.acquire() as conn:
+        t = await conn.fetchrow(
+            """
+            SELECT COUNT(*) FILTER (WHERE is_current AND row_count > 0)  AS screens_with_data,
+                   COALESCE(SUM(row_count) FILTER (WHERE is_current), 0) AS total_rows,
+                   COALESCE(SUM(row_count), 0)                           AS rows_all_versions,
+                   COUNT(*)                                              AS screen_versions
+            FROM dd_screen_versions
+            """
+        )
+        last = await conn.fetchrow(
+            "SELECT id, COALESCE(seq_no, version_no) AS seq_no, mode, COALESCE(finished_at, started_at) AS at "
+            "FROM dd_runs ORDER BY COALESCE(seq_no, version_no) DESC LIMIT 1"
+        )
+        events = int(await conn.fetchval("SELECT COUNT(*) FROM dd_runs") or 0)
+        mods = await conn.fetch(
+            """
+            SELECT COALESCE(module, 'Other') AS module, COUNT(*) AS screens, COALESCE(SUM(row_count), 0) AS rows
+            FROM dd_screen_versions WHERE is_current AND row_count > 0
+            GROUP BY COALESCE(module, 'Other') ORDER BY COALESCE(module, 'Other')
+            """
+        )
+        last_status = None
+        if last is not None:
+            c = await conn.fetchrow(
+                """
+                SELECT COUNT(*) FILTER (WHERE COALESCE(action, CASE WHEN status = 'ok' THEN 'new_version' ELSE 'failed' END) IN ('new_version', 'appended')) AS ok,
+                       COUNT(*) FILTER (WHERE COALESCE(action, CASE WHEN status = 'ok' THEN 'new_version' ELSE 'failed' END) = 'failed') AS failed
+                FROM dd_run_screens WHERE run_id = $1
+                """,
+                last["id"],
+            )
+            last_status = stats_service.outcome(int(c["ok"]), int(c["failed"]))
+    out["totals"] = {
+        "screens_with_data": int(t["screens_with_data"] or 0), "total_rows": int(t["total_rows"] or 0),
+        "rows_all_versions": int(t["rows_all_versions"] or 0), "screen_versions": int(t["screen_versions"] or 0),
+        "generation_events": events, "last_generated_at": last["at"] if last else None, "last_status": last_status,
+        "last_mode": last["mode"] if last else None, "last_seq_no": last["seq_no"] if last else None,
+    }
+    out["modules"] = [{"module": m["module"], "screens": int(m["screens"]), "rows": int(m["rows"])} for m in mods]
+    return out
+
+
+async def list_screens(profile_id: str) -> list[dict]:
+    """The profile's current data: one entry per screen (its current version), grouped by module."""
+    pool = await _profile_pool(profile_id)
+    if pool is None:
+        return []
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT v.id AS screen_version_id, v.screen_key, v.screen, v.screen_id, v.module, v.kms_module, v.feature_id,
+                   v.feature_name, v.version_no, v.row_count, v.status, v.apm_ready, v.created_at, v.updated_at,
+                   v.created_run_id, cr.seq_no AS created_seq_no,
+                   (SELECT COUNT(*) FROM dd_screen_versions x WHERE x.screen_key = v.screen_key) AS versions,
+                   (SELECT MAX(s.run_id) FROM dd_run_screens s WHERE s.screen_version_id = v.id AND s.action = 'appended') AS last_add_run_id
+            FROM dd_screen_versions v LEFT JOIN dd_runs cr ON cr.id = v.created_run_id
+            WHERE v.is_current
+            ORDER BY v.module NULLS LAST, v.screen
+            """
+        )
+    return [dict(r) for r in rows]
+
+
+async def list_screen_versions(profile_id: str, screen: str) -> list[dict]:
+    """Every version of one screen, newest first, with the event that created it and the rows added to it since."""
+    pool = await _profile_pool(profile_id)
+    if pool is None:
+        return []
+    async with pool.acquire() as conn:
+        key = await _find_key(conn, screen)
+        if key is None:
+            return []
+        rows = await conn.fetch(
+            """
+            SELECT v.id AS screen_version_id, v.screen_key, v.screen, v.version_no, v.is_current, v.row_count, v.status,
+                   v.created_at, v.updated_at, v.created_run_id, cr.seq_no AS created_seq_no, cr.mode AS created_mode,
+                   COALESCE((SELECT SUM(s.rows_added) FROM dd_run_screens s
+                             WHERE s.screen_version_id = v.id AND s.action = 'appended'), 0) AS appended_rows,
+                   (SELECT MAX(s.run_id) FROM dd_run_screens s WHERE s.screen_version_id = v.id AND s.action = 'appended') AS last_add_run_id,
+                   (SELECT COUNT(*) FROM dd_run_screens s WHERE s.screen_version_id = v.id AND s.action IN ('new_version', 'appended')) AS events
+            FROM dd_screen_versions v LEFT JOIN dd_runs cr ON cr.id = v.created_run_id
+            WHERE v.screen_key = $1
+            ORDER BY v.version_no DESC
+            """,
+            key,
+        )
+    return [dict(r) for r in rows]
+
+
+async def get_rows(
+    profile_id: str,
+    screen_version_id: int,
+    offset: int = 0,
+    limit: int = 50,
+    q: str | None = None,
+    only_run_id: int | None = None,
+    exclude_run_id: int | None = None,
+    scope: str | None = None,
+) -> dict | None:
+    """One page of the rows of a screen version, or None when the version does not exist.
+
+    q               keeps rows whose values contain this text (case-insensitive)
+    only_run_id     keeps only rows added by that generation event
+    exclude_run_id  leaves those out
+    scope           "new" = only the rows the version's latest "add rows" added; "existing" = all the others;
+                    anything else (or None) = all rows. A version nobody added rows to has no "new" rows.
+    Every row carries is_new: True when it was added by the version's latest "add rows" event."""
+    pool = await _profile_pool(profile_id)
+    if pool is None:
+        return None
+    limit = max(1, min(int(limit), 500))
+    offset = max(0, int(offset))
+    async with pool.acquire() as conn:
+        v = await conn.fetchrow(
+            """
+            SELECT v.id, v.screen_key, v.screen, v.version_no, v.is_current, v.row_count, v.fields, v.created_run_id,
+                   (SELECT MAX(s.run_id) FROM dd_run_screens s WHERE s.screen_version_id = v.id AND s.action = 'appended') AS new_run_id
+            FROM dd_screen_versions v WHERE v.id = $1
+            """,
+            screen_version_id,
+        )
+        if v is None:
+            return None
+
+        conds = ["screen_version_id = $1"]
+        args: list = [screen_version_id]
+        if q and q.strip():
+            args.append(q.strip().lower())
+            conds.append(f"position(${len(args)}::text in lower(data::text)) > 0")
+        if scope == "new":
+            if v["new_run_id"] is None:
+                conds.append("FALSE")
+            else:
+                args.append(int(v["new_run_id"]))
+                conds.append(f"run_id = ${len(args)}")
+        elif scope == "existing" and v["new_run_id"] is not None:
+            args.append(int(v["new_run_id"]))
+            conds.append(f"run_id <> ${len(args)}")
+        if only_run_id is not None:
+            args.append(int(only_run_id))
+            conds.append(f"run_id = ${len(args)}")
+        if exclude_run_id is not None:
+            args.append(int(exclude_run_id))
+            conds.append(f"run_id <> ${len(args)}")
+        where = " AND ".join(conds)
+
+        filtered = int(await conn.fetchval(f"SELECT COUNT(*) FROM dd_rows WHERE {where}", *args) or 0)
+        rows = await conn.fetch(
+            f"SELECT id, row_index, run_id, edited, data FROM dd_rows WHERE {where} "
+            f"ORDER BY row_index LIMIT ${len(args) + 1} OFFSET ${len(args) + 2}",
+            *args, limit, offset,
+        )
+
+    new_run_id = v["new_run_id"]
+    return {
+        "screen_version_id": v["id"], "screen_key": v["screen_key"], "screen": v["screen"],
+        "version_no": v["version_no"], "is_current": v["is_current"], "fields": _as_json(v["fields"]) or [],
+        "total": int(v["row_count"] or 0), "filtered_total": filtered, "offset": offset, "limit": limit,
+        "created_run_id": v["created_run_id"], "new_run_id": new_run_id,
+        "rows": [
+            {
+                "id": r["id"], "row_index": r["row_index"], "run_id": r["run_id"], "edited": r["edited"],
+                "is_new": new_run_id is not None and r["run_id"] == new_run_id,
+                "data": _as_json(r["data"]),
+            }
+            for r in rows
+        ],
+    }
+
+
+async def set_current_version(profile_id: str, screen: str, version_no: int) -> dict:
+    """Restore an older version: it becomes the screen's current version (the other versions are kept; nothing is
+    copied). Returns {"ok", "changed", "screen", "screen_key", "version_no", "previous_version_no", "error"}."""
+    pool = await _profile_pool(profile_id)
+    if pool is None:
+        return {"ok": False, "error": "This profile has no database yet."}
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", _ADVISORY_LOCK_KEY)
+            key = await _find_key(conn, screen)
+            target = None if key is None else await conn.fetchrow(
+                "SELECT id, screen, row_count, is_current FROM dd_screen_versions WHERE screen_key = $1 AND version_no = $2",
+                key, int(version_no),
+            )
+            if target is None:
+                return {"ok": False, "error": f"Version v{version_no} of this screen was not found."}
+            previous = await conn.fetchval(
+                "SELECT version_no FROM dd_screen_versions WHERE screen_key = $1 AND is_current", key
+            )
+            if target["is_current"]:
+                return {"ok": True, "changed": False, "screen": target["screen"], "screen_key": key,
+                        "version_no": int(version_no), "previous_version_no": previous}
+            await conn.execute("UPDATE dd_screen_versions SET is_current = FALSE WHERE screen_key = $1 AND is_current", key)
+            await conn.execute("UPDATE dd_screen_versions SET is_current = TRUE, updated_at = NOW() WHERE id = $1", target["id"])
+    result = {"ok": True, "changed": True, "screen": target["screen"], "screen_key": key,
+              "version_no": int(version_no), "previous_version_no": previous}
+
+    # history + summary numbers in the main database (best effort: the restore itself is already done)
+    try:
+        profile = await profiles_service.get_profile(profile_id)
+        await audit_service.log(
+            entity_type="generation", action="restored", profile_id=profile_id,
+            entity_id=key, entity_name=target["screen"],
+            summary=f"Restored v{version_no} of '{target['screen']}' as the current version"
+                    + (f" (was v{previous})." if previous else "."),
+            meta={"screen_key": key, "version_no": int(version_no), "previous_version_no": previous,
+                  "profile_name": (profile or {}).get("name"), "rows": target["row_count"]},
+        )
+        await stats_service.sync_profile(profile_id, [])
+    except Exception:  # noqa: BLE001
+        logger.exception("run_store: restored v%s of %s but could not update the history/summary", version_no, screen)
+    return result
+
+
+# ══ reading: generation events (what the old "runs" listing returned) ═════════
+
 _RUNS_SQL = """
-SELECT r.id, r.version_no, r.is_current, r.top_up, r.domain, r.subdomain, r.geography, r.resolved_geography,
+SELECT r.id,
+       COALESCE(r.seq_no, r.version_no) AS seq_no,
+       COALESCE(r.seq_no, r.version_no) AS version_no,
+       (COALESCE(r.seq_no, r.version_no) = (SELECT MAX(COALESCE(seq_no, version_no)) FROM dd_runs)) AS is_current,
+       r.top_up, r.domain, r.subdomain, r.geography, r.resolved_geography,
        r.catalog_version, r.mode, r.seed, r.target_name, r.note, r.started_at, r.finished_at,
        (r.params->>'duration_seconds')::float AS duration_seconds,
        COUNT(s.id) AS screens,
-       COUNT(s.id) FILTER (WHERE s.status = 'ok') AS ok_screens,
+       COUNT(s.id) FILTER (WHERE s.status = 'ok' AND COALESCE(s.action, 'new_version') <> 'reused') AS ok_screens,
        COUNT(s.id) FILTER (WHERE s.status <> 'ok') AS error_screens,
-       COALESCE(SUM(s.row_count), 0) AS row_count
+       COUNT(s.id) FILTER (WHERE s.action = 'new_version') AS screens_new_version,
+       COUNT(s.id) FILTER (WHERE s.action = 'appended') AS screens_appended,
+       COUNT(s.id) FILTER (WHERE s.action = 'reused') AS screens_reused,
+       COALESCE(SUM(s.rows_added), 0) AS row_count
 FROM dd_runs r LEFT JOIN dd_run_screens s ON s.run_id = r.id
-GROUP BY r.id ORDER BY r.version_no DESC
+GROUP BY r.id ORDER BY COALESCE(r.seq_no, r.version_no) DESC
 """
-
-
-def _outcome(ok_screens: int, error_screens: int) -> str:
-    """completed = every screen worked, partial = some failed, failed = none worked."""
-    if ok_screens == 0 and error_screens == 0:
-        return "empty"
-    if error_screens == 0:
-        return "completed"
-    return "failed" if ok_screens == 0 else "partial"
 
 
 def _shape(row: asyncpg.Record, profile: dict) -> dict:
     d = dict(row)
     d["row_count"] = int(d["row_count"] or 0)
-    d["status"] = _outcome(d["ok_screens"], d["error_screens"])
+    d["status"] = stats_service.outcome(d["ok_screens"], d["error_screens"])
     d["last_activity"] = d["finished_at"] or d["started_at"]
     d["profile_id"] = profile["id"]
     d["profile_name"] = profile.get("name") or profile["id"]
@@ -285,7 +732,7 @@ async def _runs_for_profile(profile: dict) -> list[dict]:
 
 
 async def list_runs(profile_id: str) -> list[dict]:
-    """Versions of one profile, newest first, with screen and row totals."""
+    """Generation events of one profile, newest first, with screen and row totals. (version_no = the event's number.)"""
     profile = await profiles_service.get_profile(profile_id)
     if not profile or profile.get("db_status") != "ready":
         return []
@@ -293,9 +740,9 @@ async def list_runs(profile_id: str) -> list[dict]:
 
 
 async def list_all_runs(limit: int | None = None) -> list[dict]:
-    """Versions of every profile, most recently active first. A profile whose database cannot be read is skipped
-    (and logged) so one broken profile never hides the others. Profiles are read one after another because only a
-    few profile pools are kept open at once."""
+    """Generation events of every profile, most recently active first. A profile whose database cannot be read is
+    skipped (and logged) so one broken profile never hides the others. Profiles are read one after another because
+    only a few profile pools are kept open at once. (Phase 3 moves the Dashboard to the summary tables instead.)"""
     out: list[dict] = []
     for profile in await profiles_service.list_profiles():
         if profile.get("db_status") != "ready":
@@ -303,14 +750,26 @@ async def list_all_runs(limit: int | None = None) -> list[dict]:
         try:
             out.extend(await _runs_for_profile(profile))
         except Exception:  # noqa: BLE001
-            logger.exception("run_store: could not read the versions of profile %s", profile.get("id"))
+            logger.exception("run_store: could not read the generations of profile %s", profile.get("id"))
     oldest = datetime.min.replace(tzinfo=timezone.utc)
     out.sort(key=lambda r: r["last_activity"] or oldest, reverse=True)
     return out[:limit] if limit else out
 
 
+# ══ bundles (downloads) ═══════════════════════════════════════════════════════
+
+def _screen_entry(v, rows: list) -> dict:
+    return {
+        "screen": v["screen"], "screen_id": v["screen_id"], "module": v["module"], "kms_module": v["kms_module"],
+        "feature_id": v["feature_id"], "feature_name": v["feature_name"], "status": v["status"],
+        "apm_ready": v["apm_ready"], "version_no": v["version_no"], "is_current": v["is_current"],
+        "fields": _as_json(v["fields"]) or [], "row_count": len(rows), "rows": rows,
+    }
+
+
 async def get_bundle(profile_id: str, run_id: int) -> dict | None:
-    """Everything stored for one version (details, screens, fields and rows) as one JSON-ready dict, or None."""
+    """What ONE generation event stored (its details, the screens it touched and the rows it added) as one
+    JSON-ready dict, or None. For an old run this is the whole old version, exactly as before."""
     profile = await profiles_service.get_profile(profile_id)
     if not profile or profile.get("db_status") != "ready":
         return None
@@ -319,7 +778,14 @@ async def get_bundle(profile_id: str, run_id: int) -> dict | None:
         run = await conn.fetchrow("SELECT * FROM dd_runs WHERE id = $1", run_id)
         if run is None:
             return None
-        screens = await conn.fetch("SELECT * FROM dd_run_screens WHERE run_id = $1 ORDER BY id", run_id)
+        screens = await conn.fetch(
+            """
+            SELECT s.*, v.version_no AS screen_version_no
+            FROM dd_run_screens s LEFT JOIN dd_screen_versions v ON v.id = s.screen_version_id
+            WHERE s.run_id = $1 ORDER BY s.id
+            """,
+            run_id,
+        )
         rows = await conn.fetch(
             "SELECT run_screen_id, data FROM dd_rows WHERE run_id = $1 ORDER BY run_screen_id, row_index", run_id
         )
@@ -329,9 +795,12 @@ async def get_bundle(profile_id: str, run_id: int) -> dict | None:
         rows_by_screen.setdefault(r["run_screen_id"], []).append(r["data"])
 
     version = {k: run[k] for k in (
-        "version_no", "is_current", "top_up", "domain", "subdomain", "geography", "resolved_geography",
+        "top_up", "domain", "subdomain", "geography", "resolved_geography",
         "catalog_version", "mode", "seed", "target_name", "note", "started_at", "finished_at",
     )}
+    version["seq_no"] = run["seq_no"] if run["seq_no"] is not None else run["version_no"]
+    version["version_no"] = version["seq_no"]  # the generation number; kept under this name for older downloads
+    version["is_current"] = False
     version["duration_seconds"] = (run["params"] or {}).get("duration_seconds")
     version["logs"] = (run["params"] or {}).get("logs") or []
     return {
@@ -345,9 +814,59 @@ async def get_bundle(profile_id: str, run_id: int) -> dict | None:
                 "screen": s["screen"], "screen_id": s["screen_id"], "module": s["module"], "kms_module": s["kms_module"],
                 "feature_id": s["feature_id"], "feature_name": s["feature_name"],
                 "status": s["status"], "message": s["message"], "apm_ready": s["apm_ready"],
-                "fields": s["fields"], "row_count": s["row_count"],
+                "action": s["action"], "screen_version_no": s["screen_version_no"], "rows_added": s["rows_added"],
+                "fields": s["fields"], "row_count": len(rows_by_screen.get(s["id"], [])),
                 "rows": rows_by_screen.get(s["id"], []),
             }
             for s in screens
         ],
+    }
+
+
+async def _version_rows(conn: asyncpg.Connection, screen_version_id: int) -> list:
+    rows = await conn.fetch(
+        "SELECT data FROM dd_rows WHERE screen_version_id = $1 ORDER BY row_index", screen_version_id
+    )
+    return [_as_json(r["data"]) for r in rows]
+
+
+async def get_screen_version_bundle(profile_id: str, screen_version_id: int) -> dict | None:
+    """One version of one screen, with all its rows (including rows added later), or None."""
+    profile = await profiles_service.get_profile(profile_id)
+    if not profile or profile.get("db_status") != "ready":
+        return None
+    pool = await profile_db.get_profile_pool(profile.get("db_name") or profile_db.db_name_for(profile_id))
+    async with pool.acquire() as conn:
+        v = await conn.fetchrow("SELECT * FROM dd_screen_versions WHERE id = $1", screen_version_id)
+        if v is None:
+            return None
+        rows = await _version_rows(conn, screen_version_id)
+    return {
+        "format": "demo-data-bundle",
+        "format_version": 2,
+        "scope": "screen_version",
+        "exported_at": datetime.now(timezone.utc),
+        "profile": {"id": profile["id"], "name": profile.get("name")},
+        "screens": [_screen_entry(v, rows)],
+    }
+
+
+async def get_current_bundle(profile_id: str) -> dict | None:
+    """The profile's current data: the current version of every screen, with all rows, or None."""
+    profile = await profiles_service.get_profile(profile_id)
+    if not profile or profile.get("db_status") != "ready":
+        return None
+    pool = await profile_db.get_profile_pool(profile.get("db_name") or profile_db.db_name_for(profile_id))
+    async with pool.acquire() as conn:
+        versions = await conn.fetch(
+            "SELECT * FROM dd_screen_versions WHERE is_current ORDER BY module NULLS LAST, screen"
+        )
+        screens = [_screen_entry(v, await _version_rows(conn, v["id"])) for v in versions]
+    return {
+        "format": "demo-data-bundle",
+        "format_version": 2,
+        "scope": "current",
+        "exported_at": datetime.now(timezone.utc),
+        "profile": {"id": profile["id"], "name": profile.get("name")},
+        "screens": screens,
     }

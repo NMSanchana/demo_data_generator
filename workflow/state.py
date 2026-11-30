@@ -37,6 +37,12 @@ class GeneratorState(TypedDict, total=False):
     # picklist fields -- {} if there were no picklist fields anywhere.
     entity_assignment_map: dict
 
+    # "Add rows" to a screen that already has data (all absent otherwise):
+    existing_rows:    list[dict]            # a bounded sample of the rows already stored (first and latest ones)
+    existing_total:   int                   # how many rows the stored version has in all
+    existing_version: int | None            # which version of the screen the rows are being added to
+    existing_values:  dict                  # {field name: [every value already used]} for identifier and name fields
+
     # --- Data generator agent outputs ---
     generated_rows:      list[dict]
     generation_batches:  list[int]    # rows returned by each LLM batch, e.g. [5, 5, 3]

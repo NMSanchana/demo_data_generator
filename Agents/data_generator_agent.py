@@ -12,6 +12,49 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 
 DEFAULT_ROW_COUNT = 20
+DEFAULT_EXISTING_SAMPLE_ROWS = 30        # rows of the existing data shown to the model when adding rows
+DEFAULT_EXISTING_SAMPLE_MAX_CHARS = 12000  # and never more than this much JSON, however many fields a row has
+DEFAULT_EXISTING_VALUES_IN_PROMPT = 200  # already-used identifier/name values listed per field (all are checked in code)
+
+
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    try:
+        return max(minimum, int(os.getenv(name, str(default))))
+    except ValueError:
+        return default
+
+
+def existing_sample_rows() -> int:
+    """How many existing rows are sent to the model as context when adding rows (EXISTING_SAMPLE_ROWS)."""
+    return _env_int("EXISTING_SAMPLE_ROWS", DEFAULT_EXISTING_SAMPLE_ROWS)
+
+
+def _natural_key(value: str) -> list:
+    """'INV-0010' sorts after 'INV-0009': digit runs compare as numbers."""
+    import re
+    return [(0, int(t)) if t.isdecimal() else (1, t.lower()) for t in re.split(r"(\d+)", str(value)) if t != ""]
+
+
+def _fit_sample(rows: list[dict]) -> list[dict]:
+    """Keep the prompt bounded: drop rows from the middle (the first and the latest ones matter most) until the
+    sample fits EXISTING_SAMPLE_MAX_CHARS."""
+    rows = list(rows)
+    limit = _env_int("EXISTING_SAMPLE_MAX_CHARS", DEFAULT_EXISTING_SAMPLE_MAX_CHARS, minimum=500)
+    while len(rows) > 2 and len(json.dumps(rows, default=str)) > limit:
+        del rows[len(rows) // 2]
+    return rows
+
+
+def _used_values_for_prompt(existing_values: dict) -> dict:
+    """{field: {"total": n, "latest": [...]}}: the highest (naturally sorted) values are the ones a new sequence must
+    continue after. Only a bounded number is listed; the code that follows checks ALL of them."""
+    cap = _env_int("EXISTING_VALUES_IN_PROMPT", DEFAULT_EXISTING_VALUES_IN_PROMPT)
+    out: dict = {}
+    for name, values in (existing_values or {}).items():
+        vals = sorted({str(v) for v in values if v is not None}, key=_natural_key)
+        if vals:
+            out[name] = {"total": len(vals), "latest": vals[-cap:]}
+    return out
 
 
 def _load_prompt(filename: str) -> str:
@@ -148,6 +191,25 @@ def _build_user_message(state: dict) -> str:
             "screen in this request):"
         )
         parts.append(json.dumps(relevant_pools))
+
+    existing_rows = state.get("existing_rows") or []
+    if existing_rows:
+        parts.append("")
+        parts.append(
+            f"existing_rows (this screen ALREADY has {state.get('existing_total') or len(existing_rows)} stored row(s) in its "
+            f"current version v{state.get('existing_version')}; below is a sample of them, the first and the latest. You are "
+            "ADDING new rows after them, not replacing them. Write the new rows so they belong to the same dataset: follow "
+            "the rules in the instructions for adding to existing data):"
+        )
+        parts.append(json.dumps(_fit_sample(existing_rows), default=str))
+        used = _used_values_for_prompt(state.get("existing_values") or {})
+        if used:
+            parts.append("")
+            parts.append(
+                "used_values (identifier and name values that are ALREADY stored for this screen. Never reuse any of "
+                "them. \"latest\" lists the highest ones: continue numbering and code sequences after them):"
+            )
+            parts.append(json.dumps(used))
 
     already = state.get("already_generated") or {}
     if already:

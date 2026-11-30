@@ -1,3 +1,5 @@
+import json
+
 from fastapi import APIRouter, HTTPException
 from service import dimensions_service
 
@@ -15,8 +17,13 @@ async def save_dimension_value(body: dict):
 
 
 @router.delete("/DeleteDimensionValue/{value_id}")
-async def remove_dimension_value(value_id: str):
-    ok = await dimensions_service.delete_dimension_value(value_id)
+async def remove_dimension_value(value_id: str, context: str | None = None):
+    """`context` (optional): JSON with readable names, e.g. {"dimensionNames": {"dim-industry": "Industry"}}."""
+    try:
+        names = json.loads(context) if context else None
+    except ValueError:
+        names = None
+    ok = await dimensions_service.delete_dimension_value(value_id, names if isinstance(names, dict) else None)
     if not ok:
         raise HTTPException(status_code=404, detail="Dimension value not found")
     return {"ok": True}
@@ -52,4 +59,4 @@ async def save_dimension_order(body: dict):
     items = body.get("items")
     if not isinstance(items, list) or not items:
         raise HTTPException(status_code=422, detail="items must be a non-empty list")
-    return await dimensions_service.save_dimension_order(items)
+    return await dimensions_service.save_dimension_order(items, body.get("context"))

@@ -73,6 +73,79 @@ CREATE TABLE IF NOT EXISTS ddpa_dimension_values (
     created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE(dimension_id, name)
 );
+
+-- ── Change history (audit log) ───────────────────────────────────────────────
+-- One row per change to a profile, dimension, rule, target, release or generation. Written by the backend in the
+-- same transaction as the change itself (see service/audit_service.py). There is no login yet, so actor stays NULL.
+CREATE TABLE IF NOT EXISTS ddpa_audit_log (
+    id            BIGSERIAL PRIMARY KEY,
+    at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    actor         TEXT,
+    entity_type   TEXT NOT NULL,
+    entity_id     TEXT,
+    entity_name   TEXT,
+    action        TEXT NOT NULL,
+    summary       TEXT NOT NULL DEFAULT '',
+    profile_id    TEXT,
+    before        JSONB,
+    after         JSONB,
+    meta          JSONB NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS ix_ddpa_audit_at           ON ddpa_audit_log (at DESC);
+CREATE INDEX IF NOT EXISTS ix_ddpa_audit_profile_at   ON ddpa_audit_log (profile_id, at DESC);
+CREATE INDEX IF NOT EXISTS ix_ddpa_audit_entity_at    ON ddpa_audit_log (entity_type, at DESC);
+
+-- ── Generation events, mirrored from each profile database ───────────────────
+-- One row per Generate click. The rows themselves stay in the profile's own database; this copy is what lets the
+-- Dashboard answer "how many runs / rows" with one cheap query instead of opening every profile database.
+-- (profile_id, run_id) is unique, so mirroring the same event twice just updates it.
+CREATE TABLE IF NOT EXISTS ddpa_generation_log (
+    id                   BIGSERIAL PRIMARY KEY,
+    profile_id           TEXT NOT NULL,
+    profile_name         TEXT,
+    run_id               BIGINT NOT NULL,
+    seq_no               INT,
+    mode                 TEXT,
+    status               TEXT NOT NULL DEFAULT 'completed',
+    screens_total        INT NOT NULL DEFAULT 0,
+    screens_ok           INT NOT NULL DEFAULT 0,
+    screens_failed       INT NOT NULL DEFAULT 0,
+    screens_new_version  INT NOT NULL DEFAULT 0,
+    screens_appended     INT NOT NULL DEFAULT 0,
+    screens_reused       INT NOT NULL DEFAULT 0,
+    rows_added           INT NOT NULL DEFAULT 0,
+    duration_seconds     DOUBLE PRECISION,
+    target_name          TEXT,
+    domain               TEXT,
+    geography            TEXT,
+    started_at           TIMESTAMPTZ,
+    finished_at          TIMESTAMPTZ,
+    summary              JSONB NOT NULL DEFAULT '[]',
+    UNIQUE (profile_id, run_id)
+);
+CREATE INDEX IF NOT EXISTS ix_ddpa_genlog_finished ON ddpa_generation_log (finished_at DESC);
+CREATE INDEX IF NOT EXISTS ix_ddpa_genlog_profile  ON ddpa_generation_log (profile_id, seq_no DESC);
+
+-- ── One summary row per profile (the Dashboard reads this) ───────────────────
+-- total_rows = rows in the profile's CURRENT data (the current version of every screen);
+-- rows_all_versions also counts the older versions that are kept.
+CREATE TABLE IF NOT EXISTS ddpa_profile_stats (
+    profile_id             TEXT PRIMARY KEY,
+    screens_with_data      INT NOT NULL DEFAULT 0,
+    total_rows             INT NOT NULL DEFAULT 0,
+    rows_all_versions      INT NOT NULL DEFAULT 0,
+    total_screen_versions  INT NOT NULL DEFAULT 0,
+    generation_events      INT NOT NULL DEFAULT 0,
+    last_generated_at      TIMESTAMPTZ,
+    last_status            TEXT,
+    updated_at             TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- One note so the history does not look empty; changes made before this existed were not recorded and are not invented.
+INSERT INTO ddpa_audit_log (entity_type, entity_id, entity_name, action, summary)
+SELECT 'system', 'history', 'Change history', 'created',
+       'Change history started. Changes made before this point were not recorded.'
+WHERE NOT EXISTS (SELECT 1 FROM ddpa_audit_log WHERE entity_type = 'system' AND entity_id = 'history');
 """
 
 

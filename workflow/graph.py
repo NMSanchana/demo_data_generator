@@ -16,7 +16,10 @@ its own caching, so repeated screens/requests stay cheap).
 
 What IS a clean, genuinely sequential per-screen pipeline is what happens
 once a screen's fields (and APM type hints, and the shared entity map) are
-already known: generate rows, then run the identifier-dedup safety net.
+already known: generate rows, then run the identifier-dedup safety net. When
+rows are being ADDED to a screen that already has data, the state also carries
+a sample of the existing rows and every identifier value already used: the
+agent continues from them and the dedup net checks against them.
 That's what this graph models:
 
   data_generator_agent
@@ -42,7 +45,7 @@ async def identifier_dedup_node(state: dict) -> dict:
     rows = state.get("generated_rows") or []
     fields = state.get("generated_fields") or []
     before = {id(r): dict(r) for r in rows}
-    deduped = dedup_identifiers(rows, fields)
+    deduped = dedup_identifiers(rows, fields, state.get("existing_values"))
     renamed = sum(1 for r in deduped for k, v in r.items() if k in before.get(id(r), {}) and before[id(r)][k] != v)
     return {"generated_rows": deduped, "dedup_renamed": renamed}
 

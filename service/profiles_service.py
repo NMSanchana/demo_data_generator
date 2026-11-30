@@ -1,11 +1,22 @@
-"""CRUD for profiles and applicability rules."""
-import json
+"""CRUD for profiles and applicability rules.
+
+Every change is written to the change history (service/audit_service.py) in the SAME transaction as the change, so
+the history can never disagree with the data.
+"""
 import logging
 
-from service import profile_db
+from service import audit_service, profile_db
 from service.postgres_client import get_pool
 
 logger = logging.getLogger(__name__)
+
+PROFILE_FIELDS = ("name", "description", "status", "selections", "overrides", "catalog_version")
+APPLICABILITY_LABELS = {"critical": "Critical", "optional": "Optional", "not_applicable": "Not applicable"}
+MAX_LISTED = 50  # most ids kept in an entry's meta
+
+
+def _label(a: str | None) -> str:
+    return APPLICABILITY_LABELS.get(a or "", a or "?")
 
 
 # ── Profiles ──────────────────────────────────────────────────────────────────
@@ -24,33 +35,114 @@ async def get_profile(profile_id: str) -> dict | None:
         return dict(row) if row else None
 
 
+def _snapshot(row: dict | None) -> dict | None:
+    return None if row is None else {k: row.get(k) for k in PROFILE_FIELDS}
+
+
+def _describe_profile_change(old: dict, new: dict, names: "audit_service.Names") -> tuple[list[str], list[str]]:
+    """(changed field names, readable parts) for an update of a profile."""
+    changed: list[str] = []
+    parts: list[str] = []
+    if old["name"] != new["name"]:
+        changed.append("name")
+        parts.append(f"renamed from '{old['name']}'")
+    if (old.get("description") or "") != (new.get("description") or ""):
+        changed.append("description")
+        parts.append("description changed")
+    if old.get("status") != new.get("status"):
+        changed.append("status")
+        parts.append(f"status {old.get('status')} \u2192 {new.get('status')}")
+    if old.get("catalog_version") != new.get("catalog_version"):
+        changed.append("catalog_version")
+        parts.append(f"catalog version {old.get('catalog_version') or 'none'} \u2192 {new.get('catalog_version') or 'none'}")
+
+    old_sel, new_sel = old.get("selections") or {}, new.get("selections") or {}
+    if old_sel != new_sel:
+        changed.append("selections")
+        for dim in sorted(set(old_sel) | set(new_sel)):
+            a, b = old_sel.get(dim), new_sel.get(dim)
+            if a == b:
+                continue
+            d = names.dimension(dim)
+            if a is None:
+                parts.append(f"{d}: set to {names.value(b)}")
+            elif b is None:
+                parts.append(f"{d}: cleared (was {names.value(a)})")
+            else:
+                parts.append(f"{d}: {names.value(a)} \u2192 {names.value(b)}")
+
+    old_ov, new_ov = old.get("overrides") or {}, new.get("overrides") or {}
+    if old_ov != new_ov:
+        changed.append("overrides")
+        added = [k for k in new_ov if k not in old_ov]
+        removed = [k for k in old_ov if k not in new_ov]
+        modified = [k for k in new_ov if k in old_ov and old_ov[k] != new_ov[k]]
+        bits = []
+        if added:
+            bits.append(f"{len(added)} added")
+        if modified:
+            bits.append(f"{len(modified)} changed")
+        if removed:
+            bits.append(f"{len(removed)} removed")
+        parts.append("manual overrides: " + ", ".join(bits))
+    return changed, parts
+
+
 async def upsert_profile(p: dict) -> dict:
+    """Create or update a profile. `p` may carry an optional "context" (readable names, see audit_service.Names)."""
     pool = get_pool()
     async with pool.acquire() as conn:
-        row = await conn.fetchrow("""
-            INSERT INTO ddpa_profiles (id, name, description, status, selections, overrides, catalog_version, updated_at)
-            VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, NOW())
-            ON CONFLICT (id) DO UPDATE SET
-                name            = EXCLUDED.name,
-                description     = EXCLUDED.description,
-                status          = EXCLUDED.status,
-                selections      = EXCLUDED.selections,
-                overrides       = EXCLUDED.overrides,
-                catalog_version = EXCLUDED.catalog_version,
-                updated_at      = NOW()
-            RETURNING *, (xmax = 0) AS inserted
-        """,
-        p["id"], p["name"], p.get("description", ""),
-        p.get("status", "draft"),
-        p.get("selections", {}),
-        p.get("overrides", {}),
-        p.get("catalogVersion") or p.get("catalog_version"),
-        )
-        result = dict(row)
+        async with conn.transaction():
+            old_row = await conn.fetchrow("SELECT * FROM ddpa_profiles WHERE id = $1 FOR UPDATE", p["id"])
+            row = await conn.fetchrow("""
+                INSERT INTO ddpa_profiles (id, name, description, status, selections, overrides, catalog_version, updated_at)
+                VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, NOW())
+                ON CONFLICT (id) DO UPDATE SET
+                    name            = EXCLUDED.name,
+                    description     = EXCLUDED.description,
+                    status          = EXCLUDED.status,
+                    selections      = EXCLUDED.selections,
+                    overrides       = EXCLUDED.overrides,
+                    catalog_version = EXCLUDED.catalog_version,
+                    updated_at      = NOW()
+                RETURNING *, (xmax = 0) AS inserted
+            """,
+            p["id"], p["name"], p.get("description", ""),
+            p.get("status", "draft"),
+            p.get("selections", {}),
+            p.get("overrides", {}),
+            p.get("catalogVersion") or p.get("catalog_version"),
+            )
+            result = dict(row)
+            inserted = bool(result.get("inserted"))
+            new_snap = _snapshot(result)
+
+            if inserted:
+                n_sel, n_ov = len(new_snap["selections"] or {}), len(new_snap["overrides"] or {})
+                await audit_service.log(
+                    conn=conn, entity_type="profile", action="created", profile_id=result["id"],
+                    entity_id=result["id"], entity_name=result["name"],
+                    summary=f"Created profile '{result['name']}' with {n_sel} dimension selection(s)"
+                            + (f" and {n_ov} manual override(s)." if n_ov else "."),
+                    after=new_snap,
+                )
+            else:
+                old_snap = _snapshot(dict(old_row)) if old_row else None
+                if old_snap is not None:
+                    names = await audit_service.load_names(conn, p.get("context"))
+                    changed, parts = _describe_profile_change(old_snap, new_snap, names)
+                    if changed:  # the page saves on every edit: an unchanged save leaves no history entry
+                        await audit_service.log(
+                            conn=conn, entity_type="profile", action="updated", profile_id=result["id"],
+                            entity_id=result["id"], entity_name=result["name"],
+                            summary=f"Updated profile '{result['name']}': " + "; ".join(parts) + ".",
+                            before=old_snap, after=new_snap, meta={"changed": changed},
+                        )
 
     # A brand-new profile gets its own database right away. Later edits never re-create it (the page saves
     # on every change); a failure is recorded on the profile (db_status='error') and never blocks the save.
-    if result.pop("inserted", False):
+    result.pop("inserted", None)
+    if inserted:
         await profile_db.ensure_profile_db(result["id"])
         refreshed = await get_profile(result["id"])
         if refreshed:
@@ -59,7 +151,10 @@ async def upsert_profile(p: dict) -> dict:
 
 
 async def delete_profile(profile_id: str) -> bool:
-    """Delete the profile AND drop its database with every version in it."""
+    """Delete the profile AND drop its database with every version in it.
+
+    In ONE transaction of the main database: the profile row, its summary row and a history entry. The generation
+    events already mirrored into ddpa_generation_log are kept on purpose, so History still shows what happened."""
     existing = await get_profile(profile_id)
     if existing is None:
         return False
@@ -67,9 +162,18 @@ async def delete_profile(profile_id: str) -> bool:
 
     pool = get_pool()
     async with pool.acquire() as conn:
-        result = await conn.execute("DELETE FROM ddpa_profiles WHERE id = $1", profile_id)
-    if result != "DELETE 1":
-        return False
+        async with conn.transaction():
+            result = await conn.execute("DELETE FROM ddpa_profiles WHERE id = $1", profile_id)
+            if result != "DELETE 1":
+                return False
+            await conn.execute("DELETE FROM ddpa_profile_stats WHERE profile_id = $1", profile_id)
+            await audit_service.log(
+                conn=conn, entity_type="profile", action="deleted", profile_id=profile_id,
+                entity_id=profile_id, entity_name=existing.get("name"),
+                summary=f"Deleted profile '{existing.get('name') or profile_id}' and its stored data.",
+                before=_snapshot(existing) | {"id": profile_id},
+                meta={"db_name": db_name},
+            )
 
     try:
         await profile_db.drop_database(db_name)
@@ -87,33 +191,73 @@ async def list_rules() -> list[dict]:
         return [dict(r) for r in rows]
 
 
+def _rule_text(names: "audit_service.Names", feature_id: str, dimension_id: str, value_id: str, applicability: str) -> str:
+    return (f"{names.feature(feature_id)} is {_label(applicability)} for "
+            f"{names.dimension(dimension_id)} = {names.value(value_id)}")
+
+
 async def upsert_rule(r: dict) -> dict:
+    """Create or update one rule. `r` may carry an optional "context" with readable names."""
     pool = get_pool()
     async with pool.acquire() as conn:
-        row = await conn.fetchrow("""
-            INSERT INTO ddpa_rules (id, feature_id, dimension_id, value_id, applicability)
-            VALUES ($1, $2, $3, $4, $5)
-            ON CONFLICT (id) DO UPDATE SET
-                feature_id   = EXCLUDED.feature_id,
-                dimension_id = EXCLUDED.dimension_id,
-                value_id     = EXCLUDED.value_id,
-                applicability = EXCLUDED.applicability
-            RETURNING *
-        """,
-        r["id"], r["featureId"], r["dimensionId"], r["valueId"], r["applicability"],
-        )
-        return dict(row)
+        async with conn.transaction():
+            old = await conn.fetchrow("SELECT * FROM ddpa_rules WHERE id = $1 FOR UPDATE", r["id"])
+            row = await conn.fetchrow("""
+                INSERT INTO ddpa_rules (id, feature_id, dimension_id, value_id, applicability)
+                VALUES ($1, $2, $3, $4, $5)
+                ON CONFLICT (id) DO UPDATE SET
+                    feature_id   = EXCLUDED.feature_id,
+                    dimension_id = EXCLUDED.dimension_id,
+                    value_id     = EXCLUDED.value_id,
+                    applicability = EXCLUDED.applicability
+                RETURNING *
+            """,
+            r["id"], r["featureId"], r["dimensionId"], r["valueId"], r["applicability"],
+            )
+            if old is None or old["applicability"] != row["applicability"]:
+                names = await audit_service.load_names(conn, r.get("context"))
+                text = _rule_text(names, row["feature_id"], row["dimension_id"], row["value_id"], row["applicability"])
+                await audit_service.log(
+                    conn=conn, entity_type="rule", action="created" if old is None else "updated",
+                    entity_id=row["id"], entity_name=names.feature(row["feature_id"]),
+                    summary=("Rule added: " if old is None else "Rule changed: ") + text
+                            + ("" if old is None else f" (was {_label(old['applicability'])})") + ".",
+                    before=None if old is None else dict(old), after=dict(row),
+                    meta={"feature_id": row["feature_id"], "dimension_id": row["dimension_id"], "value_id": row["value_id"]},
+                )
+            return dict(row)
 
 
-async def delete_rule(rule_id: str) -> bool:
+async def delete_rule(rule_id: str, context: dict | None = None) -> bool:
     pool = get_pool()
     async with pool.acquire() as conn:
-        result = await conn.execute("DELETE FROM ddpa_rules WHERE id = $1", rule_id)
-        return result == "DELETE 1"
+        async with conn.transaction():
+            old = await conn.fetchrow("SELECT * FROM ddpa_rules WHERE id = $1 FOR UPDATE", rule_id)
+            result = await conn.execute("DELETE FROM ddpa_rules WHERE id = $1", rule_id)
+            if result != "DELETE 1" or old is None:
+                return False
+            names = await audit_service.load_names(conn, context)
+            await audit_service.log(
+                conn=conn, entity_type="rule", action="deleted", entity_id=rule_id,
+                entity_name=names.feature(old["feature_id"]),
+                summary="Rule removed: " + _rule_text(names, old["feature_id"], old["dimension_id"], old["value_id"], old["applicability"]) + ".",
+                before=dict(old),
+                meta={"feature_id": old["feature_id"], "dimension_id": old["dimension_id"], "value_id": old["value_id"]},
+            )
+            return True
 
 
-async def upsert_rules_bulk(rules: list[dict]) -> int:
-    """Insert/update many rules in ONE transaction (used by the bulk rule builder).
+def _group_text(names: "audit_service.Names", groups: dict[tuple[str, str], int]) -> str:
+    """'Industry = Manufacturing' for one dimension value, or 'N dimension values' for several."""
+    if len(groups) == 1:
+        (dim, val), = groups.keys()
+        return f"{names.dimension(dim)} = {names.value(val)}"
+    return f"{len(groups)} dimension values"
+
+
+async def upsert_rules_bulk(rules: list[dict], context: dict | None = None) -> int:
+    """Insert/update many rules in ONE transaction (used by the bulk rule builder), with one history entry that
+    says how many were new, changed or already the same.
     Rule ids are deterministic (rule-<feature>-<dimension>-<value>) so re-applying the same
     scope updates rows instead of duplicating them."""
     if not rules:
@@ -122,6 +266,10 @@ async def upsert_rules_bulk(rules: list[dict]) -> int:
     pool = get_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
+            existing = {
+                r["id"]: r["applicability"]
+                for r in await conn.fetch("SELECT id, applicability FROM ddpa_rules WHERE id = ANY($1::text[])", [x[0] for x in rows])
+            }
             await conn.executemany("""
                 INSERT INTO ddpa_rules (id, feature_id, dimension_id, value_id, applicability)
                 VALUES ($1, $2, $3, $4, $5)
@@ -131,13 +279,59 @@ async def upsert_rules_bulk(rules: list[dict]) -> int:
                     value_id      = EXCLUDED.value_id,
                     applicability = EXCLUDED.applicability
             """, rows)
+
+            created = sum(1 for x in rows if x[0] not in existing)
+            updated = sum(1 for x in rows if x[0] in existing and existing[x[0]] != x[4])
+            same = len(rows) - created - updated
+            by_app: dict[str, int] = {}
+            groups: dict[tuple[str, str], int] = {}
+            for _id, _f, dim, val, app in rows:
+                by_app[app] = by_app.get(app, 0) + 1
+                groups[(dim, val)] = groups.get((dim, val), 0) + 1
+            names = await audit_service.load_names(conn, context)
+            apps = ", ".join(f"{_label(a)} \u00d7{n}" for a, n in sorted(by_app.items()))
+            detail = ", ".join(x for x in (f"{created} new" if created else "", f"{updated} changed" if updated else "",
+                                           f"{same} already the same" if same else "") if x)
+            await audit_service.log(
+                conn=conn, entity_type="rules_bulk", action="applied",
+                entity_id=f"{len(groups)}-values", entity_name=_group_text(names, groups),
+                summary=f"Applied {len(rows)} rule(s) for {_group_text(names, groups)}: {apps} ({detail}).",
+                meta={
+                    "count": len(rows), "created": created, "updated": updated, "unchanged": same,
+                    "by_applicability": by_app,
+                    "targets": [{"dimension_id": d, "value_id": v, "count": n} for (d, v), n in list(groups.items())[:MAX_LISTED]],
+                    "feature_ids": [x[1] for x in rows][:MAX_LISTED],
+                },
+            )
     return len(rows)
 
 
-async def delete_rules_bulk(rule_ids: list[str]) -> int:
+async def delete_rules_bulk(rule_ids: list[str], context: dict | None = None) -> int:
     if not rule_ids:
         return 0
     pool = get_pool()
     async with pool.acquire() as conn:
-        result = await conn.execute("DELETE FROM ddpa_rules WHERE id = ANY($1::text[])", rule_ids)
-        return int(result.split()[-1])
+        async with conn.transaction():
+            old = await conn.fetch("SELECT * FROM ddpa_rules WHERE id = ANY($1::text[])", rule_ids)
+            result = await conn.execute("DELETE FROM ddpa_rules WHERE id = ANY($1::text[])", rule_ids)
+            deleted = int(result.split()[-1])
+            if deleted:
+                names = await audit_service.load_names(conn, context)
+                groups: dict[tuple[str, str], int] = {}
+                by_app: dict[str, int] = {}
+                for r in old:
+                    groups[(r["dimension_id"], r["value_id"])] = groups.get((r["dimension_id"], r["value_id"]), 0) + 1
+                    by_app[r["applicability"]] = by_app.get(r["applicability"], 0) + 1
+                apps = ", ".join(f"{_label(a)} \u00d7{n}" for a, n in sorted(by_app.items()))
+                await audit_service.log(
+                    conn=conn, entity_type="rules_bulk", action="removed",
+                    entity_id=f"{len(groups)}-values", entity_name=_group_text(names, groups) if groups else None,
+                    summary=f"Removed {deleted} rule(s)" + (f" for {_group_text(names, groups)}" if groups else "")
+                            + (f": {apps}." if apps else "."),
+                    meta={
+                        "count": deleted, "by_applicability": by_app,
+                        "targets": [{"dimension_id": d, "value_id": v, "count": n} for (d, v), n in list(groups.items())[:MAX_LISTED]],
+                        "feature_ids": [r["feature_id"] for r in old][:MAX_LISTED],
+                    },
+                )
+            return deleted

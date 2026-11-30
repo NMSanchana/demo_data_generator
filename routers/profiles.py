@@ -2,12 +2,38 @@ import hashlib
 import json
 import re
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import Response
-from service import profiles_service, profile_db, run_store
+from models import PlanPreviewRequest, PlanPreviewResponse
+from service import plan_preview, profiles_service, profile_db, run_store
 
 router = APIRouter(prefix="/api/v1/store", tags=["profiles"])
+
+
+def _slug(text: str, fallback: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", text or "").strip("_") or fallback
+
+
+def _bundle_response(bundle: dict, filename: str) -> Response:
+    """A bundle as a downloadable JSON file with its SHA-256 in a header."""
+    body = json.dumps(jsonable_encoder(bundle), ensure_ascii=False, indent=2).encode("utf-8")
+    return Response(
+        content=body,
+        media_type="application/json",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Bundle-SHA256": hashlib.sha256(body).hexdigest(),
+            "Access-Control-Expose-Headers": "Content-Disposition, X-Bundle-SHA256",
+        },
+    )
+
+
+async def _require_profile(profile_id: str) -> dict:
+    profile = await profiles_service.get_profile(profile_id)
+    if not profile:
+        raise HTTPException(status_code=404, detail="Profile not found")
+    return profile
 
 
 @router.get("/GetProfiles")
@@ -46,28 +72,94 @@ async def create_profile_db(profile_id: str):
 
 @router.get("/GetProfileRuns/{profile_id}")
 async def get_profile_runs(profile_id: str):
-    """The stored versions (v1, v2, ...) of this profile's data, newest first."""
+    """The generation events of this profile (#1, #2, ...), newest first. (Versions are per screen: see GetScreenVersions.)"""
     return await run_store.list_runs(profile_id)
 
 
 @router.get("/GetRunBundle/{profile_id}/{run_id}")
 async def get_run_bundle(profile_id: str, run_id: int):
-    """Download one stored version (details, screens and rows) as a JSON file."""
+    """Download what ONE generation event stored (the screens it touched and the rows it added) as a JSON file."""
     bundle = await run_store.get_bundle(profile_id, run_id)
     if bundle is None:
+        raise HTTPException(status_code=404, detail="Generation not found")
+    return _bundle_response(bundle, f"{_slug(profile_id, 'profile')}-run{bundle['version']['version_no']}.json")
+
+
+# ── the profile page: what data a profile has ────────────────────────────────
+
+@router.get("/GetProfileOverview/{profile_id}")
+async def get_profile_overview(profile_id: str):
+    """Totals of the profile's current data, its latest generation and the rows per module."""
+    overview = await run_store.profile_overview(profile_id)
+    if overview is None:
+        raise HTTPException(status_code=404, detail="Profile not found")
+    return overview
+
+
+@router.get("/GetProfileScreens/{profile_id}")
+async def get_profile_screens(profile_id: str):
+    """The profile's current data: one entry per screen (its current version, row count, number of versions)."""
+    await _require_profile(profile_id)
+    return await run_store.list_screens(profile_id)
+
+
+@router.get("/GetScreenVersions/{profile_id}")
+async def get_screen_versions(profile_id: str, screen: str = Query(..., min_length=1, description="screen_key, screen id or screen name")):
+    """Every version of one screen, newest first."""
+    await _require_profile(profile_id)
+    return await run_store.list_screen_versions(profile_id, screen)
+
+
+@router.get("/GetScreenRows/{profile_id}/{screen_version_id}")
+async def get_screen_rows(
+    profile_id: str,
+    screen_version_id: int,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=500),
+    q: str | None = None,
+    scope: str | None = Query(None, pattern="^(all|existing|new)$", description="new = rows the latest 'add rows' added"),
+    only_run_id: int | None = None,
+):
+    """One page of a screen version's rows (search with q). Each row says whether it is new (is_new)."""
+    await _require_profile(profile_id)
+    page = await run_store.get_rows(profile_id, screen_version_id, offset, limit, q, only_run_id=only_run_id, scope=scope)
+    if page is None:
         raise HTTPException(status_code=404, detail="Version not found")
-    body = json.dumps(jsonable_encoder(bundle), ensure_ascii=False, indent=2).encode("utf-8")
-    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", profile_id).strip("_") or "profile"
-    filename = f"{slug}-v{bundle['version']['version_no']}.json"
-    return Response(
-        content=body,
-        media_type="application/json",
-        headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
-            "X-Bundle-SHA256": hashlib.sha256(body).hexdigest(),
-            "Access-Control-Expose-Headers": "Content-Disposition, X-Bundle-SHA256",
-        },
-    )
+    return page
+
+
+@router.post("/SetCurrentScreenVersion")
+async def set_current_screen_version(body: dict):
+    """Restore an older version of a screen as its current version. Body: {profile_id, screen, version_no}."""
+    profile_id, screen, version_no = body.get("profile_id"), body.get("screen"), body.get("version_no")
+    if not profile_id or not screen or not isinstance(version_no, int):
+        raise HTTPException(status_code=422, detail="profile_id, screen and version_no are required")
+    await _require_profile(profile_id)
+    result = await run_store.set_current_version(profile_id, screen, version_no)
+    if not result.get("ok"):
+        raise HTTPException(status_code=404, detail=result.get("error") or "Version not found")
+    return result
+
+
+@router.get("/GetCurrentBundle/{profile_id}")
+async def get_current_bundle(profile_id: str):
+    """Download the profile's current data (the current version of every screen, all rows) as a JSON file."""
+    await _require_profile(profile_id)
+    bundle = await run_store.get_current_bundle(profile_id)
+    if bundle is None:
+        raise HTTPException(status_code=404, detail="This profile has no database yet")
+    return _bundle_response(bundle, f"{_slug(profile_id, 'profile')}-current.json")
+
+
+@router.get("/GetScreenVersionBundle/{profile_id}/{screen_version_id}")
+async def get_screen_version_bundle(profile_id: str, screen_version_id: int):
+    """Download one version of one screen (all its rows) as a JSON file."""
+    await _require_profile(profile_id)
+    bundle = await run_store.get_screen_version_bundle(profile_id, screen_version_id)
+    if bundle is None:
+        raise HTTPException(status_code=404, detail="Version not found")
+    entry = bundle["screens"][0]
+    return _bundle_response(bundle, f"{_slug(profile_id, 'profile')}-{_slug(entry['screen'], 'screen')}-v{entry['version_no']}.json")
 
 
 @router.get("/GetRules")
@@ -80,9 +172,20 @@ async def save_rule(body: dict):
     return await profiles_service.upsert_rule(body)
 
 
+def _context(raw: str | None) -> dict | None:
+    """Optional readable names the frontend sends along (JSON in a query parameter); anything unreadable is ignored."""
+    if not raw:
+        return None
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
 @router.delete("/DeleteRule/{rule_id}")
-async def remove_rule(rule_id: str):
-    ok = await profiles_service.delete_rule(rule_id)
+async def remove_rule(rule_id: str, context: str | None = None):
+    ok = await profiles_service.delete_rule(rule_id, _context(context))
     if not ok:
         raise HTTPException(status_code=404, detail="Rule not found")
     return {"ok": True}
@@ -99,7 +202,7 @@ async def save_rules_bulk(body: dict):
     for r in rules:
         if r.get("applicability") not in ("critical", "optional", "not_applicable"):
             raise HTTPException(status_code=400, detail=f"Invalid applicability: {r.get('applicability')!r}")
-    return {"saved": await profiles_service.upsert_rules_bulk(rules)}
+    return {"saved": await profiles_service.upsert_rules_bulk(rules, body.get("context"))}
 
 
 @router.post("/DeleteRulesBulk")
@@ -107,4 +210,11 @@ async def delete_rules_bulk(body: dict):
     ids = body.get("ids") or []
     if len(ids) > MAX_BULK:
         raise HTTPException(status_code=400, detail=f"At most {MAX_BULK} ids per request")
-    return {"deleted": await profiles_service.delete_rules_bulk(ids)}
+    return {"deleted": await profiles_service.delete_rules_bulk(ids, body.get("context"))}
+
+
+@router.post("/GetPlanPreview", response_model=PlanPreviewResponse)
+async def get_plan_preview(body: PlanPreviewRequest):
+    """What Generate will do to each screen of this profile, before generating: 'currently v2, 120 rows -> will
+    create v3', 'will add rows to v2 (120 -> 170)' or 'no data yet -> will create v1'. Nothing is generated or written."""
+    return await plan_preview.build_preview(body)

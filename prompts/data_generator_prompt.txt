@@ -61,6 +61,14 @@ You will be given:
   - allowed_values: a closed list. Use ONLY values from it, written exactly.
   - required: true means the value must never be empty.
 
+- existing_rows, existing total and used_values (optional): present ONLY
+  when you are ADDING rows to a screen that already has stored data.
+  existing_rows is a sample of those stored rows (the first and the latest
+  ones, not necessarily all of them). used_values lists, per identifier or
+  name field, how many values are already used and the highest ones ("latest").
+  When they are absent, this is a first generation for the screen and
+  nothing below about existing data applies.
+
 Your job — generate rows only:
 
 Generate exactly row_count rows of realistic demo data for the given
@@ -104,6 +112,30 @@ fields.
   taking priority over the on-screen "kind".
 - Each row must be a flat dict where keys are exactly the field_names given
   in "fields".
+
+When existing_rows is present (you are adding to existing data):
+- The new rows must look like they were always part of the same dataset. Read
+  existing_rows first and match them:
+  - Do NOT repeat any identifier, code, name or other unique value that is
+    already used (see used_values and existing_rows). Every new value must be
+    new.
+  - Continue numbering and code sequences from where they stopped: if the
+    latest identifier is "CUST-0042", the next one is "CUST-0043", keeping the
+    same prefix, separator and number of digits.
+  - Stay consistent with the existing rows: the same company, entity and
+    place names where they are shared, the same naming style, language and
+    locale, the same geography, currency and units, and dates in the same
+    format and in the same range of time (continue the timeline, do not jump
+    to an unrelated period). Where existing_rows and the domain/geography
+    context differ, follow existing_rows.
+  - The existing rows are only for reference. Do NOT copy them and do NOT
+    return them again: return exactly row_count NEW rows.
+  - Values that must come from a fixed list (preferred_picklist_values,
+    parent_values, allowed_values, apm_fk_options) still follow those lists
+    exactly. Rows may use a different mix of those values than the existing
+    ones.
+  - existing_rows may contain keys that are not in "fields" (the screen may
+    have changed since). Ignore such keys: the new rows use only "fields".
 
 Return ONLY valid JSON in exactly this shape:
 {

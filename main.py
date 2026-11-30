@@ -26,11 +26,11 @@ from service.apm_client import execute_save
 from service.apm_session import parse_login, login_warnings
 from service import feature_resolver, relationship_planner
 from service.postgres_client import init_pool, close_pool
-from service import profile_db, run_store, kms_catalog, job_store
+from service import profile_db, run_store, kms_catalog, job_store, stats_service
 from service.run_log import RunLog, plain_error
 from Agents import architecture_agent
 from Agents.apm_resolver_agent import resolve_apm_schema
-from Agents.data_generator_agent import build_entity_assignment_map
+from Agents.data_generator_agent import build_entity_assignment_map, existing_sample_rows
 from steps import schema_extraction
 from tools.schema_parser import classify_fields
 from steps.apm_schema_resolution import resolve_for_generation
@@ -38,7 +38,7 @@ from tools.row_mapper import map_row_to_schema
 from localedata.domain import DOMAIN_LIST
 from localedata import apm_modules
 from service.table_setup import run_migrations
-from routers import profiles, targets, dimensions, dashboard, kms
+from routers import profiles, targets, dimensions, dashboard, kms, audit
 
 load_dotenv()
 
@@ -96,14 +96,24 @@ app.include_router(targets.router)
 app.include_router(dimensions.router)
 app.include_router(dashboard.router)
 app.include_router(kms.router)
+app.include_router(audit.router)
+
+
+async def _startup_backfill() -> None:
+    try:
+        await profile_db.backfill_profile_dbs()
+        await stats_service.backfill_summaries()
+    except Exception:  # noqa: BLE001 -- never let a background task die noisily
+        logger.exception("startup backfill failed")
 
 
 @app.on_event("startup")
 async def on_startup():
     await init_pool()
     await run_migrations()
-    # give every existing profile a database (in the background, so startup is not held up)
-    app.state.backfill_task = asyncio.create_task(profile_db.backfill_profile_dbs())
+    # In the background, so startup is not held up: give every profile a database, upgrade the existing ones to the
+    # per-screen-version schema, then fill the Dashboard's summary tables from them.
+    app.state.backfill_task = asyncio.create_task(_startup_backfill())
 
 
 @app.on_event("shutdown")
@@ -314,7 +324,8 @@ async def _plan_relationships(request: GenerateRequest, screen_contexts: list[di
     return info
 
 
-# Reused parent rows are copied into the new version so every version stays complete.
+# Most rows of an already-stored parent screen that are loaded to link child screens to. The parent's rows are
+# only read: they are not copied or stored again (versions are per screen).
 MAX_REUSED_ROWS = 1000
 
 
@@ -333,7 +344,7 @@ def _error_result(ctx: dict, message: str) -> ScreenResult:
 
 
 def _reused_result(screen_id: str, data: dict) -> ScreenResult:
-    """A parent screen that was not generated: its rows come from the profile's current stored version."""
+    """A parent screen that was not generated: its rows come from that screen's current stored version."""
     version = data.get("version_no")
     rows = data.get("rows") or []
     return ScreenResult(
@@ -347,6 +358,28 @@ def _reused_result(screen_id: str, data: dict) -> ScreenResult:
         reused=True, reused_from_version=version,
         relationship_notes=[f"Reused from v{version} ({len(rows)} row(s) already in your database); not generated again."],
     )
+
+
+async def _existing_context(request: GenerateRequest, ctx: dict) -> dict:
+    """"Add rows" to a screen that already has data: the sample of its existing rows and every identifier/name value
+    already used, so the generator continues from them and the dedup step checks against them. {} when the mode is
+    not "add" or the screen has no data yet (then it is a first generation). Never raises."""
+    if request.profile.mode != "add":
+        return {}
+    try:
+        key = profile_db.screen_key(ctx.get("screen_id"), ctx.get("screen_name"))
+        sample = await run_store.stored_screen_rows_sample(request.profile.id, key, existing_sample_rows())
+        if not sample or not sample["rows"]:
+            return {}
+        names = [f["field_name"] for f in ctx["fields"] if f.get("kind") in ("identifier", "name")]
+        values = await run_store.used_identifier_values(request.profile.id, key, names)
+        return {
+            "existing_rows": sample["rows"], "existing_total": sample["total"],
+            "existing_version": sample["version_no"], "existing_values": values,
+        }
+    except Exception:  # noqa: BLE001
+        logger.exception("generate: could not read the existing rows of %s -- generating without them", ctx.get("screen_name"))
+        return {}
 
 
 async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
@@ -372,7 +405,7 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
         + (f", target {request.profile.target_name}" if request.profile.target_name else "")
         + (f", geography '{raw_geography}'" if raw_geography else "")
         + (f", domain '{domain_value}'" if domain_value else "")
-        + (". New rows will be added to the current version." if request.profile.mode == "add" else ".")
+        + (". New rows will be added to each screen's current version." if request.profile.mode == "add" else ". Each generated screen gets its next version.")
     )
     if not APM_ENABLED:
         log.info("APM is switched off (APM_ENABLED=false): rows are previews and cannot be pushed.")
@@ -523,6 +556,17 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
         job.update_screen(key, status="generating")
         for n in notes:
             log.info(n, sname)
+        existing = await _existing_context(request, ctx)
+        if request.profile.mode == "add":
+            if existing:
+                n_used = sum(len(v) for v in existing["existing_values"].values())
+                log.info(
+                    f"Adding to v{existing['existing_version']} ({existing['existing_total']} row(s) now): "
+                    f"{len(existing['existing_rows'])} existing row(s) are used as context and {n_used} used identifier/name value(s) are kept unique.",
+                    sname,
+                )
+            else:
+                log.info("No data stored for this screen yet, so this creates v1.", sname)
         log.info(f"Generating {want_rows} row(s)" + (f" using {len(parent_values)} linked field(s)" if parent_values else "") + ".", sname)
         screen_started = time.monotonic()
 
@@ -538,6 +582,7 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
             "apm_type_hints": apm_resolution.get("scalar_fields", {}) if apm_ready else {},
             "entity_assignment_map": entity_assignment_maps.get(ctx["module"], {}),
             "parent_values": parent_values,
+            **existing,
         }
 
         try:
@@ -573,9 +618,16 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
         else:
             log.info(f"Generated {len(rows)} row(s) in {len(batches)} batch(es) ({', '.join(map(str, batches))}) in {took}s.", sname)
         if final_state.get("dedup_renamed"):
-            log.info(f"{final_state['dedup_renamed']} duplicate identifier value(s) were renamed to keep them unique.", sname)
+            log.info(f"{final_state['dedup_renamed']} duplicate identifier value(s) were renamed to keep them unique"
+                     + (" (including values already stored)." if existing else "."), sname)
         if plan and ctx.get("screen_id"):
-            sources[_up(ctx["screen_id"])] = {"name": ctx["screen_name"], "fields": ctx["fields"], "rows": rows}
+            # Child screens may point at any row of this screen. When rows are being added to existing data, that
+            # includes the rows that were already there (not only the new ones).
+            source_rows = rows
+            if existing:
+                already = await run_store.stored_screen_data(request.profile.id, [ctx["screen_id"]], max_rows=MAX_REUSED_ROWS)
+                source_rows = ((already.get(_up(ctx["screen_id"])) or {}).get("rows") or []) + rows
+            sources[_up(ctx["screen_id"])] = {"name": ctx["screen_name"], "fields": ctx["fields"], "rows": source_rows}
         finish(key, ScreenResult(
             status="ok",
             feature_id=feat.id, feature_name=feat.name, data_template=ctx["data_template"],
@@ -599,11 +651,12 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
             relationship_notes=notes,
         ), "done", took)
 
-    # Store this run as the next version in the profile's own database. Best effort: never fails the request.
-    # Screens in screens-list order (reused parents first). In "Add to existing" mode the reused parents are
-    # already in the current version, so they are not stored again.
+    # Store this run in the profile's own database: a new version of each generated screen, or (mode "add") the new
+    # rows added to each screen's current version. Best effort: never fails the request.
+    # Screens in screens-list order (reused parents first). A reused parent is only recorded as "reused": its rows
+    # stay in its own current version and are not copied.
     results = [results_by_key[k] for k in sorted(results_by_key)]
-    to_store = [r for r in results if not (r.reused and request.profile.mode == "add")]
+    to_store = results
     meta = {
         "top_up": request.profile.top_up,
         "mode": request.profile.mode,
@@ -625,10 +678,18 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
     meta["logs"] = list(log.entries)
     storage = await run_store.save_run(request.profile.id, meta, to_store)
     if storage.get("saved"):
+        for sc in storage.get("screens") or []:
+            if sc["action"] == "new_version":
+                log.info(f"Stored as a new version: v{sc['version_no']} ({sc['rows_added']} row(s)).", sc["screen"])
+            elif sc["action"] == "appended":
+                log.info(
+                    f"Added {sc['rows_added']} row(s) to the current version v{sc['version_no']}"
+                    + (f" (now {sc['total_rows']} row(s))." if sc.get("total_rows") is not None else "."),
+                    sc["screen"],
+                )
         log.info(
-            f"Stored as v{storage.get('version_no')}" + (" (rows added to the existing version)" if storage.get("appended") else "")
-            + f" in database {storage.get('db_name')}: {storage.get('rows_saved')} row(s)."
-            + (" Reused parent rows were copied into it." if reused_n and not storage.get("appended") else "")
+            f"Saved as generation #{storage.get('seq_no')} in database {storage.get('db_name')}: "
+            f"{storage.get('rows_saved')} row(s) stored."
         )
     else:
         log.error(f"The rows were generated but NOT stored in the profile database: {storage.get('error') or 'no reason given'}")
