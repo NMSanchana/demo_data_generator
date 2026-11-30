@@ -11,6 +11,8 @@ You will be given:
 - domain (optional): the client's business domain
 - subdomain (optional): further specialisation
 - geography (optional): a location to flavor naming conventions
+- dimension_brief (optional): every dimension of the profile (company size, currency and language, tax regime, ...) and
+  how each one shapes the data. The values you write must fit all of it, not only the domain and geography
 - picklist_field_names: a list of distinct picklist field names collected
   across every screen in this request
 

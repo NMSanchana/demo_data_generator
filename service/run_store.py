@@ -91,14 +91,14 @@ async def _save(conn: asyncpg.Connection, meta: dict, results: list) -> dict:
         run_id = await conn.fetchval(
             """
             INSERT INTO dd_runs (version_no, seq_no, status, is_current, top_up, domain, subdomain, geography,
-                                 resolved_geography, catalog_version, mode, seed, target_id, target_name,
+                                 resolved_geography, mode, seed,
                                  row_count_requested, params, finished_at)
-            VALUES ($1, $1, 'completed', FALSE, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, NOW())
+            VALUES ($1, $1, 'completed', FALSE, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, NOW())
             RETURNING id
             """,
             seq_no, add_mode, meta.get("domain"), meta.get("subdomain"), meta.get("geography"),
-            meta.get("resolved_geography"), meta.get("catalog_version"), mode, meta.get("seed"),
-            meta.get("target_id"), meta.get("target_name"), meta.get("row_count"),
+            meta.get("resolved_geography"), mode, meta.get("seed"),
+            meta.get("row_count"),
             {
                 "features": [r.feature_id for r in results if r.feature_id],
                 # Real wall-clock time of the request. started_at/finished_at cannot show this: both come from
@@ -699,7 +699,7 @@ SELECT r.id,
        COALESCE(r.seq_no, r.version_no) AS version_no,
        (COALESCE(r.seq_no, r.version_no) = (SELECT MAX(COALESCE(seq_no, version_no)) FROM dd_runs)) AS is_current,
        r.top_up, r.domain, r.subdomain, r.geography, r.resolved_geography,
-       r.catalog_version, r.mode, r.seed, r.target_name, r.note, r.started_at, r.finished_at,
+       r.mode, r.seed, r.note, r.started_at, r.finished_at,
        (r.params->>'duration_seconds')::float AS duration_seconds,
        COUNT(s.id) AS screens,
        COUNT(s.id) FILTER (WHERE s.status = 'ok' AND COALESCE(s.action, 'new_version') <> 'reused') AS ok_screens,
@@ -796,7 +796,7 @@ async def get_bundle(profile_id: str, run_id: int) -> dict | None:
 
     version = {k: run[k] for k in (
         "top_up", "domain", "subdomain", "geography", "resolved_geography",
-        "catalog_version", "mode", "seed", "target_name", "note", "started_at", "finished_at",
+        "mode", "seed", "note", "started_at", "finished_at",
     )}
     version["seq_no"] = run["seq_no"] if run["seq_no"] is not None else run["version_no"]
     version["version_no"] = version["seq_no"]  # the generation number; kept under this name for older downloads

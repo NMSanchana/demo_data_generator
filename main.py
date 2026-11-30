@@ -31,6 +31,7 @@ from service.run_log import RunLog, plain_error
 from Agents import architecture_agent
 from Agents.apm_resolver_agent import resolve_apm_schema
 from Agents.data_generator_agent import build_entity_assignment_map, existing_sample_rows
+from Agents.dimension_brief_agent import build_dimension_brief
 from steps import schema_extraction
 from tools.schema_parser import classify_fields
 from steps.apm_schema_resolution import resolve_for_generation
@@ -38,7 +39,7 @@ from tools.row_mapper import map_row_to_schema
 from localedata.domain import DOMAIN_LIST
 from localedata import apm_modules
 from service.table_setup import run_migrations
-from routers import profiles, targets, dimensions, dashboard, kms, audit
+from routers import profiles, dimensions, dashboard, kms, audit
 
 load_dotenv()
 
@@ -92,7 +93,6 @@ app.add_middleware(
 
 # Register store routers
 app.include_router(profiles.router)
-app.include_router(targets.router)
 app.include_router(dimensions.router)
 app.include_router(dashboard.router)
 app.include_router(kms.router)
@@ -402,7 +402,6 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
     n_requested = sum(len(f.data_templates) for f in request.features)
     log.info(
         f"{mode_label} run for profile '{request.profile.name}': {n_requested} screen(s) requested"
-        + (f", target {request.profile.target_name}" if request.profile.target_name else "")
         + (f", geography '{raw_geography}'" if raw_geography else "")
         + (f", domain '{domain_value}'" if domain_value else "")
         + (". New rows will be added to each screen's current version." if request.profile.mode == "add" else ". Each generated screen gets its next version.")
@@ -496,6 +495,22 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
         first_error = next((c["error"] for c in screen_contexts if not c["ok"]), "Generation failed.")
         raise JobFailed(plain_error(first_error))
 
+    # Phase 1b: dimension breakdown. The profile's dimensions (all of them, not only Industry and Geography) are read once
+    # here, and the resulting brief goes to the picklist step and to every screen's generation below.
+    dimension_brief = None
+    if request.dimensions:
+        log.info(f"Reading the profile's {len(request.dimensions)} dimension(s) before generating: "
+                 + ", ".join(f"{d.name} = {d.value}" for d in request.dimensions) + ".")
+        dimension_brief = await build_dimension_brief(
+            request.profile.name,
+            [d.model_dump() for d in request.dimensions],
+            [c["screen_name"] for c in screen_contexts if c["ok"]],
+        )
+        if dimension_brief and dimension_brief.get("source") == "agent":
+            log.info("Dimensions read: " + (dimension_brief.get("summary") or "ready") + ".")
+        elif dimension_brief:
+            log.warning("Could not interpret the dimensions with the model; the picks are passed to every screen as they are.")
+
     # Phase 2: entity-assignment consistency, grouped per resolved module
     # (same picklist-consistency goal as before -- a feature's picklists
     # should agree with other features resolved into the same module).
@@ -513,6 +528,7 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
             subdomain=subdomain_value,
             geography=raw_geography,
             picklist_field_names=picklist_field_names,
+            dimension_brief=dimension_brief,
         )
         if picklist_field_names:
             n_pools = len(entity_assignment_maps[module])
@@ -577,6 +593,7 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
             "subdomain": subdomain_value,
             "geography": geography_for_next_screen,
             "geography_already_resolved": geography_resolved_yet,
+            "dimension_brief": dimension_brief,
             "row_count": feat.row_count or request.row_count,
             "generated_fields": ctx["fields"],
             "apm_type_hints": apm_resolution.get("scalar_fields", {}) if apm_ready else {},
@@ -662,8 +679,6 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
         "mode": request.profile.mode,
         "domain": domain_value, "subdomain": subdomain_value, "geography": raw_geography,
         "resolved_geography": next((r.resolved_geography for r in results if r.resolved_geography), None),
-        "catalog_version": request.profile.catalog_version,
-        "target_id": request.profile.target_id, "target_name": request.profile.target_name,
         "row_count": request.row_count,
         "duration_seconds": round(time.monotonic() - started, 1),
     }

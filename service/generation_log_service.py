@@ -13,7 +13,7 @@ _SELECT = """
 SELECT l.id, l.run_id, l.profile_id, COALESCE(p.name, l.profile_name, l.profile_id) AS profile_name,
        (p.id IS NULL) AS profile_deleted,
        l.seq_no, l.mode, l.status, l.screens_total, l.screens_ok, l.screens_failed, l.screens_new_version,
-       l.screens_appended, l.screens_reused, l.rows_added, l.duration_seconds, l.target_name, l.domain, l.geography,
+       l.screens_appended, l.screens_reused, l.rows_added, l.duration_seconds, l.domain, l.geography,
        l.started_at, l.finished_at, COALESCE(l.finished_at, l.started_at) AS at, l.summary
 FROM ddpa_generation_log l LEFT JOIN ddpa_profiles p ON p.id = l.profile_id
 """
@@ -38,8 +38,7 @@ def _where(profile_id: str | None, status: str | None, mode: str | None, q: str 
         add("l.mode = ?", mode)
     if q and q.strip():
         add(
-            "position(?::text in lower(coalesce(p.name, l.profile_name, '') || ' ' || coalesce(l.target_name, '') || ' ' || "
-            "coalesce(l.domain, '') || ' ' || coalesce(l.geography, '') || ' ' || l.summary::text)) > 0",
+            "position(?::text in lower(coalesce(p.name, l.profile_name, '') || ' ' || coalesce(l.domain, '') || ' ' || coalesce(l.geography, '') || ' ' || l.summary::text)) > 0",
             q.strip().lower(),
         )
     if date_from is not None:

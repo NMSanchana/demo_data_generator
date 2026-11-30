@@ -18,7 +18,6 @@ CREATE TABLE IF NOT EXISTS ddpa_profiles (
     status        TEXT NOT NULL DEFAULT 'draft',
     selections    JSONB NOT NULL DEFAULT '{}',
     overrides     JSONB NOT NULL DEFAULT '{}',
-    catalog_version TEXT,
     updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -38,15 +37,6 @@ CREATE TABLE IF NOT EXISTS ddpa_rules (
     value_id      TEXT NOT NULL,
     applicability TEXT NOT NULL,
     created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
--- Targets: a named destination (name + environment) recorded with each run
-CREATE TABLE IF NOT EXISTS ddpa_targets (
-    id                TEXT PRIMARY KEY,
-    name              TEXT NOT NULL,
-    environment       TEXT NOT NULL DEFAULT 'dev',
-    is_default        BOOLEAN NOT NULL DEFAULT FALSE,
-    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 -- Custom dimensions added by people (the built-in ones stay in the frontend seed)
@@ -75,7 +65,7 @@ CREATE TABLE IF NOT EXISTS ddpa_dimension_values (
 );
 
 -- ── Change history (audit log) ───────────────────────────────────────────────
--- One row per change to a profile, dimension, rule, target, release or generation. Written by the backend in the
+-- One row per change to a profile, dimension, rule or generation. Written by the backend in the
 -- same transaction as the change itself (see service/audit_service.py). There is no login yet, so actor stays NULL.
 CREATE TABLE IF NOT EXISTS ddpa_audit_log (
     id            BIGSERIAL PRIMARY KEY,
@@ -115,7 +105,6 @@ CREATE TABLE IF NOT EXISTS ddpa_generation_log (
     screens_reused       INT NOT NULL DEFAULT 0,
     rows_added           INT NOT NULL DEFAULT 0,
     duration_seconds     DOUBLE PRECISION,
-    target_name          TEXT,
     domain               TEXT,
     geography            TEXT,
     started_at           TIMESTAMPTZ,

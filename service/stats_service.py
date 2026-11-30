@@ -32,7 +32,7 @@ def outcome(ok: int, failed: int) -> str:
 # ── reading one profile database ──────────────────────────────────────────────
 
 _EVENTS_SQL = """
-SELECT r.id, COALESCE(r.seq_no, r.version_no) AS seq_no, r.mode, r.target_name, r.domain, r.geography,
+SELECT r.id, COALESCE(r.seq_no, r.version_no) AS seq_no, r.mode, r.domain, r.geography,
        r.started_at, r.finished_at, (r.params->>'duration_seconds')::float AS duration_seconds
 FROM dd_runs r
 WHERE ($1::bigint[] IS NULL OR r.id = ANY($1::bigint[]))
@@ -104,15 +104,15 @@ def _generation_text(ev: dict, profile_name: str) -> str:
 _UPSERT_EVENT_SQL = """
 INSERT INTO ddpa_generation_log (
     profile_id, profile_name, run_id, seq_no, mode, status, screens_total, screens_ok, screens_failed,
-    screens_new_version, screens_appended, screens_reused, rows_added, duration_seconds, target_name, domain,
+    screens_new_version, screens_appended, screens_reused, rows_added, duration_seconds, domain,
     geography, started_at, finished_at, summary)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20::jsonb)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19::jsonb)
 ON CONFLICT (profile_id, run_id) DO UPDATE SET
     profile_name = EXCLUDED.profile_name, seq_no = EXCLUDED.seq_no, mode = EXCLUDED.mode, status = EXCLUDED.status,
     screens_total = EXCLUDED.screens_total, screens_ok = EXCLUDED.screens_ok, screens_failed = EXCLUDED.screens_failed,
     screens_new_version = EXCLUDED.screens_new_version, screens_appended = EXCLUDED.screens_appended,
     screens_reused = EXCLUDED.screens_reused, rows_added = EXCLUDED.rows_added,
-    duration_seconds = EXCLUDED.duration_seconds, target_name = EXCLUDED.target_name, domain = EXCLUDED.domain,
+    duration_seconds = EXCLUDED.duration_seconds, domain = EXCLUDED.domain,
     geography = EXCLUDED.geography, started_at = EXCLUDED.started_at, finished_at = EXCLUDED.finished_at,
     summary = EXCLUDED.summary
 RETURNING (xmax = 0) AS inserted
@@ -181,7 +181,7 @@ async def sync_profile(profile_id: str, run_ids: list[int] | None = None, audit_
                     _UPSERT_EVENT_SQL,
                     profile_id, name, ev["id"], ev["seq_no"], ev["mode"], ev["status"], ev["screens_total"], ev["screens_ok"],
                     ev["screens_failed"], ev["screens_new_version"], ev["screens_appended"], ev["screens_reused"],
-                    ev["rows_added"], ev["duration_seconds"], ev["target_name"], ev["domain"], ev["geography"],
+                    ev["rows_added"], ev["duration_seconds"], ev["domain"], ev["geography"],
                     ev["started_at"], ev["finished_at"], ev["screens"],
                 )
                 if inserted and audit_new:

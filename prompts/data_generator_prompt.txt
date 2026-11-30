@@ -48,6 +48,11 @@ You will be given:
   "Closed"]}. When a field name appears here, ONLY use values from that
   exact pool (do not invent alternatives), so the same named entities stay
   consistent across every screen in this request.
+- dimension_brief (optional): the profile's dimensions, already read for you
+  by an earlier step: a summary of the demo, one entry per dimension saying
+  how its value shapes the data, shared_facts every screen must follow, and
+  conflicts with the winner of each. Present whenever the profile has
+  dimensions picked. domain and geography above are two of these dimensions.
 - fields: the already-extracted form fields for this screen (field_name,
   kind, selector) — produced by a separate, deterministic extraction step.
   Do NOT re-extract fields from HTML; use exactly this list.
@@ -70,6 +75,19 @@ You will be given:
   nothing below about existing data applies.
 
 Your job — generate rows only:
+
+When dimension_brief is present, the data must be driven by ALL of its
+dimensions, equally:
+- Every dimension in "guidance" must visibly shape the rows where it applies
+  (names, places, currencies, languages, tax and registration formats, sizes
+  and volumes, amounts, dates, terminology). Do not use only domain and
+  geography and ignore the rest, and do not ignore a dimension because you
+  do not recognise it: follow its "shapes_data_by" text.
+- Follow "shared_facts" exactly, so every screen of the run agrees.
+- Where "conflicts" names a winner, follow the winner.
+- The brief never overrides the field rules below (types, max_length,
+  allowed_values, picklist and parent values): it decides what the content is,
+  not what shape it has.
 
 Generate exactly row_count rows of realistic demo data for the given
 fields.

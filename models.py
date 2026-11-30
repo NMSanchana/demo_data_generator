@@ -36,14 +36,11 @@ class ProfileMeta(BaseModel):
     critical/optional/N-A for this profile (via its own applicability rules)
     and which of them are selected for this run. The backend does not
     re-derive applicability from this; it's carried through purely so runs
-    can be traced back to the profile/target/run configuration that
+    can be traced back to the profile/run configuration that
     produced them (logging, history, debugging a bad run later).
     """
     id:              str
     name:            str
-    catalog_version: str | None = None
-    target_id:       str | None = None
-    target_name:     str | None = None
     top_up:  bool = Field(
         False, description="'Add rows to the existing data instead of creating a new version'. "
                             "The rows are appended to each screen's current version "
@@ -81,8 +78,24 @@ class ResolvedFeature(BaseModel):
     row_count: int | None = Field(None, ge=1, le=100, description="Overrides the request-level row_count for every screen under this feature")
 
 
+class DimensionPick(BaseModel):
+    """One setting of the profile: a dimension and the value picked for it. EVERY dimension is sent (Industry, Geography,
+    Company Size, Language & Currency, Statutory Regime, ... and any dimension people created), not just two of them."""
+    id:          str
+    name:        str
+    description: str = Field("", description="What the dimension means, so dimensions people created are understood too")
+    priority:    int = Field(99, description="1 = highest. When two picks disagree about the data, the lower number wins")
+    value_id:    str | None = None
+    value:       str
+
+
 class GenerateRequest(BaseModel):
     profile: ProfileMeta
+    dimensions: list[DimensionPick] = Field(
+        default_factory=list,
+        description="All of the profile's dimension picks. They are read once, before any row is generated (see "
+                    "Agents/dimension_brief_agent.py), and shape the data of every screen.",
+    )
     domain:    str | None = Field(None, description="Resolved from the profile's Industry dimension selection, e.g. 'Manufacturing'")
     subdomain: str | None = Field(None, description="Optional further specialisation, if the frontend's dimensions ever add one")
     geography: str | None = Field(None, description="Resolved from the profile's Geography dimension selection, e.g. 'India'")

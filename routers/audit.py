@@ -1,6 +1,5 @@
 """Change history (audit log) endpoints. The log is written by the backend itself (service/audit_service.py);
-these endpoints only read it, plus one call that records a catalog release, because releases are frozen in the
-browser and the backend would not otherwise know."""
+these endpoints only read it."""
 
 from datetime import date, datetime, time, timezone
 
@@ -60,24 +59,6 @@ async def get_audit_count(
         profile_id=profile_id, entity_type=entity_type, action=action, exclude_action=exclude_action, q=q,
         date_from=_when(from_, "from"), date_to=_when(to, "to", end_of_day=True),
     )}
-
-
-@router.post("/LogRelease")
-async def log_release(body: dict):
-    """Record that a catalog release was frozen. Body: {id, name, version, summary?}. Calling it twice for the same
-    release id writes one entry."""
-    rid, name, version = str(body.get("id") or "").strip(), str(body.get("name") or "").strip(), str(body.get("version") or "").strip()
-    if not rid or not (name or version):
-        raise HTTPException(status_code=422, detail="A release needs an id and a name or version")
-    if await audit_service.entry_exists("release", rid, "created"):
-        return {"ok": True, "logged": False}
-    note = str(body.get("summary") or "").strip()
-    await audit_service.log(
-        entity_type="release", action="created", entity_id=rid, entity_name=name or version,
-        summary=f"Catalog version {version or name} frozen" + (f" ({name})" if name and version else "") + (f": {note}" if note else "."),
-        meta={k: body.get(k) for k in ("version", "name", "featureCount", "summary") if body.get(k) is not None},
-    )
-    return {"ok": True, "logged": True}
 
 
 @router.get("/GetGenerationLog")

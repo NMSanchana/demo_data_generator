@@ -1,7 +1,7 @@
 """
 Change history ("audit log") in the main platform database (table ddpa_audit_log).
 
-Every change to a profile, dimension, rule, target, release or generation is one row: when, what kind of thing,
+Every change to a profile, dimension, rule or generation is one row: when, what kind of thing,
 which one, what happened, a plain-language summary and, optionally, the state before and after.
 
 How to write an entry
@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 # What the History page can filter on. Kept here so the backend and the filters stay in step.
 ENTITY_TYPES = (
     "profile", "dimension", "dimension_value", "dimension_order", "rule", "rules_bulk",
-    "target", "release", "generation", "system",
+    "generation", "system",
 )
 ACTIONS = ("created", "updated", "deleted", "applied", "removed", "generated", "restored")
 

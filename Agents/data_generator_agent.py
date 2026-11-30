@@ -86,6 +86,7 @@ async def build_entity_assignment_map(
     subdomain: str | None,
     geography: str | None,
     picklist_field_names: list[str],
+    dimension_brief: dict | None = None,
 ) -> dict[str, list[str]]:
     if not picklist_field_names:
         return {}
@@ -98,6 +99,9 @@ async def build_entity_assignment_map(
         parts.append(f"subdomain: {subdomain}")
     if geography:
         parts.append(f"geography: {geography}")
+    if dimension_brief:
+        parts.append("dimension_brief (every dimension of the profile, already read; the values must fit it):")
+        parts.append(json.dumps(dimension_brief, default=str))
     parts.append("")
     parts.append("picklist_field_names:")
     parts.append(json.dumps(picklist_field_names))
@@ -134,6 +138,16 @@ def _build_user_message(state: dict) -> str:
             "geography_already_resolved: "
             + ("true" if state.get("geography_already_resolved") else "false")
         )
+
+    brief = state.get("dimension_brief")
+    if brief:
+        parts.append("")
+        parts.append(
+            "dimension_brief (the profile's dimensions, read for you before generation. EVERY dimension listed here "
+            "shapes the data of this screen, none is optional. Follow shared_facts exactly, and where two dimensions "
+            "disagree follow the winner named in conflicts):"
+        )
+        parts.append(json.dumps(brief, default=str))
 
     apm_type_hints = state.get("apm_type_hints") or {}
     if apm_type_hints:

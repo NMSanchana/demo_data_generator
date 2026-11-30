@@ -10,7 +10,7 @@ from service.postgres_client import get_pool
 
 logger = logging.getLogger(__name__)
 
-PROFILE_FIELDS = ("name", "description", "status", "selections", "overrides", "catalog_version")
+PROFILE_FIELDS = ("name", "description", "status", "selections", "overrides")
 APPLICABILITY_LABELS = {"critical": "Critical", "optional": "Optional", "not_applicable": "Not applicable"}
 MAX_LISTED = 50  # most ids kept in an entry's meta
 
@@ -52,9 +52,6 @@ def _describe_profile_change(old: dict, new: dict, names: "audit_service.Names")
     if old.get("status") != new.get("status"):
         changed.append("status")
         parts.append(f"status {old.get('status')} \u2192 {new.get('status')}")
-    if old.get("catalog_version") != new.get("catalog_version"):
-        changed.append("catalog_version")
-        parts.append(f"catalog version {old.get('catalog_version') or 'none'} \u2192 {new.get('catalog_version') or 'none'}")
 
     old_sel, new_sel = old.get("selections") or {}, new.get("selections") or {}
     if old_sel != new_sel:
@@ -95,15 +92,14 @@ async def upsert_profile(p: dict) -> dict:
         async with conn.transaction():
             old_row = await conn.fetchrow("SELECT * FROM ddpa_profiles WHERE id = $1 FOR UPDATE", p["id"])
             row = await conn.fetchrow("""
-                INSERT INTO ddpa_profiles (id, name, description, status, selections, overrides, catalog_version, updated_at)
-                VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, NOW())
+                INSERT INTO ddpa_profiles (id, name, description, status, selections, overrides, updated_at)
+                VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, NOW())
                 ON CONFLICT (id) DO UPDATE SET
                     name            = EXCLUDED.name,
                     description     = EXCLUDED.description,
                     status          = EXCLUDED.status,
                     selections      = EXCLUDED.selections,
                     overrides       = EXCLUDED.overrides,
-                    catalog_version = EXCLUDED.catalog_version,
                     updated_at      = NOW()
                 RETURNING *, (xmax = 0) AS inserted
             """,
@@ -111,7 +107,6 @@ async def upsert_profile(p: dict) -> dict:
             p.get("status", "draft"),
             p.get("selections", {}),
             p.get("overrides", {}),
-            p.get("catalogVersion") or p.get("catalog_version"),
             )
             result = dict(row)
             inserted = bool(result.get("inserted"))

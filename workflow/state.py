@@ -20,6 +20,10 @@ class GeneratorState(TypedDict, total=False):
                                       # reuse it as-is instead of re-resolving)
     row_count: int | None
 
+    # The profile's dimensions, read once per request by Agents/dimension_brief_agent.py: what every pick means for the
+    # data, the facts the picks agree on and which pick wins a disagreement. None when the profile has no picks.
+    dimension_brief: dict | None
+
     # Already-resolved by the pre-pass in main.py (architecture_agent +
     # schema_extraction step) -- this graph does not re-resolve or
     # re-extract.
