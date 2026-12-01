@@ -24,15 +24,17 @@ from service.run_log import RunLog
 MAX_JOBS = 50
 JOB_TTL_SECONDS = 6 * 3600
 
-SCREEN_STATUSES = ("waiting", "generating", "done", "reused", "failed")
-FINISHED_STATUSES = ("done", "reused", "failed")
+SCREEN_STATUSES = ("waiting", "generating", "done", "reused", "failed", "stopped")
+FINISHED_STATUSES = ("done", "reused", "failed", "stopped")
 
 
 class Job:
-    def __init__(self, profile_id: str, profile_name: str) -> None:
+    def __init__(self, profile_id: str, profile_name: str, mode: str = "partial") -> None:
         self.id = uuid.uuid4().hex[:12]
         self.profile_id = profile_id
         self.profile_name = profile_name
+        self.mode = mode
+        self.cancel_requested = False
         self.created = time.monotonic()
         self.finished_at: float | None = None
         self.status = "preparing"  # preparing | running | completed | failed
@@ -53,12 +55,21 @@ class Job:
             "screen_id": None, "feature_name": None, "row_count": 0, "message": None,
             "auto_added": False, "auto_added_for": [], "reused_from_version": None,
             "result_index": None, "seconds": None,
+            "started_at": None, "target_rows": None,
             **extra,
         })
         return key
 
     def update_screen(self, key: int, **fields: Any) -> None:
         self.screens[key].update(fields)
+
+    def start_screen(self, key: int, target_rows: int | None = None) -> None:
+        """Mark a screen as the one being generated right now (started_at = seconds since the run began)."""
+        self.screens[key].update(status="generating", started_at=round(time.monotonic() - self.created, 1), target_rows=target_rows)
+
+    def request_cancel(self) -> None:
+        """Ask the run to stop. The screen being generated finishes; screens not yet started are skipped."""
+        self.cancel_requested = True
 
     def add_result(self, key: int, result: dict, **screen_fields: Any) -> None:
         """Store the full result of a finished screen and update that screen's status line."""
@@ -105,6 +116,9 @@ class Job:
             "results": self.results[result_from:],
             "result_next": len(self.results),
             "storage": self.storage,
+            "profile_name": self.profile_name,
+            "mode": self.mode,
+            "cancel_requested": self.cancel_requested,
         }
 
 
@@ -123,9 +137,15 @@ def _prune() -> None:
             _jobs.pop(j.id, None)
 
 
-def create_job(profile_id: str, profile_name: str) -> Job:
+def active_job(profile_id: str | None = None) -> Job | None:
+    """The newest run that has not finished yet (for one profile when given)."""
+    live = [j for j in _jobs.values() if not j.finished and (profile_id is None or j.profile_id == profile_id)]
+    return max(live, key=lambda j: j.created) if live else None
+
+
+def create_job(profile_id: str, profile_name: str, mode: str = "partial") -> Job:
     _prune()
-    job = Job(profile_id, profile_name)
+    job = Job(profile_id, profile_name, mode)
     _jobs[job.id] = job
     return job
 

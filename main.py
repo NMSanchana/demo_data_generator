@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 
 from models import (
     GenerateRequest,
+    ActiveJobResponse,
     GenerateStartResponse,
     JobStatusResponse,
     PlanNotice,
@@ -455,6 +456,16 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
                     log.warning(f"{plan['names'].get(sid, sid)} was expected in the stored data but could not be read; screens that need it get invented values.")
                     continue
                 rr = _reused_result(sid, data)
+                if APM_ENABLED:
+                    # the APM check stored with the old version can be stale or missing: ask again, so the rows can be pushed
+                    try:
+                        rsid = data.get("screen_id") or sid
+                        raliases = [rsid.split("_", 1)[1]] if "_" in rsid else ([rsid] if rsid else [])
+                        rres = await resolve_for_generation(data.get("module") or "", rr.screen, raliases)
+                        rr.apm_ready = bool(rres.get("ok"))
+                        rr.apm_disabled_reason = None if rr.apm_ready else rres.get("error")
+                    except Exception:  # noqa: BLE001
+                        logger.exception("generate: APM check of reused screen %s failed", sid)
                 reused_results.append(rr)
                 log.info(f"Reusing {rr.screen}: {rr.row_count} row(s) already in your database (v{rr.reused_from_version}); not generated again.", rr.screen)
         except Exception:  # noqa: BLE001
@@ -555,6 +566,12 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
     for ctx in screen_contexts:
         if not ctx["ok"]:
             continue  # already shown as failed above
+        if job.cancel_requested:
+            not_started = [c for c in screen_contexts if c["ok"] and c["_key"] not in results_by_key]
+            for c in not_started:
+                job.update_screen(c["_key"], status="stopped", message="Stopped before this screen started.")
+            log.warning(f"Stopped on request: {len(not_started)} screen(s) were not started.")
+            break
         feat = ctx["feature"]
         key = ctx["_key"]
 
@@ -569,7 +586,7 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
 
         sname = ctx["screen_name"]
         want_rows = feat.row_count or request.row_count or 20
-        job.update_screen(key, status="generating")
+        job.start_screen(key, want_rows)
         for n in notes:
             log.info(n, sname)
         existing = await _existing_context(request, ctx)
@@ -686,6 +703,9 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
     reused_n = sum(1 for r in results if r.reused)
     failed_n = sum(1 for r in results if r.status != "ok")
     total_rows = sum(r.row_count for r in generated)
+    if job.cancel_requested and not generated:
+        job.fail("Stopped before any screen was generated, so nothing was stored.")
+        return
     log.info(
         f"Finished: {len(generated)} screen(s) generated" + (f", {reused_n} reused" if reused_n else "") + (f", {failed_n} failed" if failed_n else "")
         + f", {total_rows} new row(s), in {meta['duration_seconds']}s. Storing in the profile database."
@@ -732,9 +752,36 @@ async def _run_job(job: job_store.Job, request: GenerateRequest) -> None:
 @app.post("/generate", response_model=GenerateStartResponse)
 async def generate(request: GenerateRequest):
     """Starts a run in the background and returns at once. Follow it with GET /generate/{job_id}."""
-    job = job_store.create_job(request.profile.id, request.profile.name)
+    running = job_store.active_job(request.profile.id)
+    if running is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"A run for this profile is already in progress ({running.profile_name}). Wait for it to finish or stop it first.",
+        )
+    job = job_store.create_job(request.profile.id, request.profile.name, request.profile.mode)
     job.task = asyncio.create_task(_run_job(job, request))
     return GenerateStartResponse(job_id=job.id)
+
+
+@app.get("/generate/active", response_model=ActiveJobResponse)
+async def generate_active(profile_id: str | None = None):
+    """The run still in progress (for one profile when profile_id is given), so a page that was closed or reloaded can follow it again."""
+    job = job_store.active_job(profile_id)
+    if job is None:
+        return ActiveJobResponse()
+    return ActiveJobResponse(job_id=job.id, profile_id=job.profile_id, profile_name=job.profile_name, mode=job.mode)
+
+
+@app.post("/generate/{job_id}/cancel", response_model=JobStatusResponse)
+async def generate_cancel(job_id: str):
+    """Stops a run after the screen being generated: screens not yet started are skipped, finished ones are still stored."""
+    job = job_store.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="This run is no longer available (the backend may have restarted).")
+    if not job.finished and not job.cancel_requested:
+        job.request_cancel()
+        job.log.warning("Stop requested: the screen being generated will finish, the others are skipped.")
+    return JobStatusResponse(**job.snapshot())
 
 
 @app.get("/generate/{job_id}", response_model=JobStatusResponse)

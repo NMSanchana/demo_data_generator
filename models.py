@@ -205,7 +205,7 @@ class JobScreen(BaseModel):
     screen:     str
     screen_id:  str | None = None
     feature_name: str | None = None
-    status:     Literal["waiting", "generating", "done", "reused", "failed"]
+    status:     Literal["waiting", "generating", "done", "reused", "failed", "stopped"]
     row_count:  int = 0
     message:    str | None = Field(None, description="Why the screen failed (status 'failed')")
     auto_added: bool = False
@@ -213,6 +213,8 @@ class JobScreen(BaseModel):
     reused_from_version: int | None = None
     result_index: int | None = Field(None, description="Position of this screen's full result in the results list, once it has finished")
     seconds:    float | None = Field(None, description="How long this screen took to generate")
+    started_at: float | None = Field(None, description="Seconds after the run began when this screen started generating")
+    target_rows: int | None = Field(None, description="Rows this screen is generating")
 
 
 class JobStatusResponse(BaseModel):
@@ -229,6 +231,16 @@ class JobStatusResponse(BaseModel):
     results:    list[ScreenResult] = Field(default_factory=list, description="Finished screens (with rows) from result_from on")
     result_next: int = Field(0, description="Pass this as result_from on the next poll")
     storage:    StorageInfo | None = None
+    profile_name: str | None = None
+    mode:       str | None = None
+    cancel_requested: bool = Field(False, description="A stop was requested; the run ends after the screen being generated")
+
+
+class ActiveJobResponse(BaseModel):
+    job_id:     str | None = Field(None, description="The run still in progress, or null when none is")
+    profile_id: str | None = None
+    profile_name: str | None = None
+    mode:       str | None = None
 
 
 class SaveRowRequest(BaseModel):
