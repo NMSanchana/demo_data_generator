@@ -148,6 +148,26 @@ CREATE TABLE IF NOT EXISTS ddpa_used_keys (
 );
 CREATE INDEX IF NOT EXISTS ix_ddpa_used_keys_lookup ON ddpa_used_keys (screen_key, field_name);
 
+-- ── APM screen -> module/endpoint memory ────────────────────────────────────
+-- Where a screen's Save endpoint was really found (it is not always in the module the KMS names, e.g. Role lives in
+-- Framework). Searched once, then reused by everyone; re-verified on use and re-searched if the endpoint moves.
+CREATE TABLE IF NOT EXISTS ddpa_apm_screen_map (
+    kms_module_norm  TEXT NOT NULL,
+    screen_norm      TEXT NOT NULL,
+    kms_module       TEXT,
+    screen           TEXT,
+    apm_module       TEXT NOT NULL,
+    path_prefix      TEXT NOT NULL,
+    entity           TEXT NOT NULL,
+    endpoint_path    TEXT NOT NULL,
+    schema_name      TEXT NOT NULL,
+    confidence       REAL,
+    matched_by       TEXT NOT NULL DEFAULT 'kms_module',
+    resolved_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_verified_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (kms_module_norm, screen_norm)
+);
+
 -- One note so the history does not look empty; changes made before this existed were not recorded and are not invented.
 INSERT INTO ddpa_audit_log (entity_type, entity_id, entity_name, action, summary)
 SELECT 'system', 'history', 'Change history', 'created',

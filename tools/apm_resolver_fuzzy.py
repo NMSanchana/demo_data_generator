@@ -201,3 +201,53 @@ def resolve_field_name(target: str, candidates: list[str]) -> tuple[str, float] 
     if best_score < FIELD_MIN_CONFIDENCE:
         return None
     return best_candidate, round(best_score, 3)
+
+# ---------------------------------------------------------------------
+# Ranking helpers used by the cross-module search (Agents/apm_resolver_agent.py)
+# ---------------------------------------------------------------------
+
+FIELD_OVERLAP_SIMILARITY = 0.85
+
+
+def schema_property_names(spec: dict, schema_name: str) -> list[str]:
+    """Every top-level property name of one request schema (no FK lookups, cheap)."""
+    schema = spec.get("components", {}).get("schemas", {}).get(schema_name, {})
+    return list((schema.get("properties") or {}).keys())
+
+
+def field_overlap(field_hints: list[str] | None, props: list[str]) -> float:
+    """0..1 -- how many of the screen's field names (from the KMS schema, or from a generated row) are found among
+    the endpoint schema's properties. Used to pick the right module when the same screen name exists in several."""
+    hints = [_normalize(h) for h in (field_hints or []) if h]
+    hints = list(dict.fromkeys(h for h in hints if h))
+    norm_props = [_normalize(p) for p in props]
+    if not hints or not norm_props:
+        return 0.0
+    prop_set = set(norm_props)
+    matched = 0
+    for h in hints:
+        if h in prop_set or any(_similarity(h, p) >= FIELD_OVERLAP_SIMILARITY for p in norm_props):
+            matched += 1
+    return round(matched / max(1, min(len(hints), len(norm_props))), 3)
+
+
+def rank_save_endpoints(
+    spec: dict, screen_queries: list[str], field_hints: list[str] | None = None, min_name: float = 0.0,
+) -> list[dict]:
+    """Every Save endpoint in a swagger spec scored against the screen: {path, operation_id, entity, schema_name,
+    name_score, overlap}. Sorted best first. Endpoints below min_name are dropped."""
+    queries = [_normalize(q) for q in screen_queries if q]
+    out = []
+    for path, operation_id, entity, schema_name in iter_save_operations(spec):
+        if not schema_name:
+            continue
+        name_score = max((_similarity(_normalize(entity), q) for q in queries), default=0.0)
+        if name_score < min_name:
+            continue
+        overlap = field_overlap(field_hints, schema_property_names(spec, schema_name))
+        out.append({
+            "path": path, "operation_id": operation_id, "entity": entity, "schema_name": schema_name,
+            "name_score": round(name_score, 3), "overlap": overlap,
+        })
+    out.sort(key=lambda c: (c["name_score"], c["overlap"]), reverse=True)
+    return out

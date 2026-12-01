@@ -252,7 +252,8 @@ async def _build_contexts(resolved: list[dict]) -> list[dict]:
         sid = r.get("screen_id") or ""
         aliases = [sid.split("_", 1)[1]] if "_" in sid else ([sid] if sid else [])
         if APM_ENABLED:
-            apm_resolution = await resolve_for_generation(r["apm_module"], r["screen_name"], aliases)
+            field_hints = [f["field_name"] for f in fields if f.get("field_name")]  # lets the resolver pick the right module by schema
+            apm_resolution = await resolve_for_generation(r["apm_module"], r["screen_name"], aliases, field_hints)
         else:
             apm_resolution = {"ok": False, "error": "APM is switched off (APM_ENABLED=false) -- preview only."}
 
@@ -879,12 +880,21 @@ async def save_row(request: SaveRowRequest, raw_request: Request):
     if login is None:
         return SaveRowResponse(ok=False, error=login_problem)
 
-    resolution = await resolve_apm_schema(request.module, request.screen)
+    row_fields = list(request.row.keys())  # the generated row's own field names help pick the right module
+    resolution = await resolve_apm_schema(request.module, request.screen, field_hints=row_fields)
     if not resolution.get("ok"):
         return SaveRowResponse(ok=False, error=resolution.get("error"), login_warnings=login_warnings(login))
 
     mapping = await map_row_to_schema(request.row, resolution["scalar_fields"], request.screen, login)
     result = await execute_save(resolution["path_prefix"], resolution["endpoint_path"], login_header, mapping["body"])
+
+    # The remembered location can go stale (endpoint moved). A 404 means "not there": forget it, search again, retry once.
+    if not result["ok"] and result.get("status_code") == 404:
+        fresh = await resolve_apm_schema(request.module, request.screen, force_refresh=True, field_hints=row_fields)
+        if fresh.get("ok") and fresh["endpoint_path"] != resolution["endpoint_path"]:
+            resolution = fresh
+            mapping = await map_row_to_schema(request.row, resolution["scalar_fields"], request.screen, login)
+            result = await execute_save(resolution["path_prefix"], resolution["endpoint_path"], login_header, mapping["body"])
 
     logger.info(
         "save-row: screen=%r db=%r user=%r -> %s ok=%s",
