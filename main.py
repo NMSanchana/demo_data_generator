@@ -27,7 +27,7 @@ from service.apm_client import execute_save
 from service.apm_session import parse_login, login_warnings
 from service import feature_resolver, relationship_planner
 from service.postgres_client import init_pool, close_pool
-from service import profile_db, run_store, kms_catalog, job_store, stats_service
+from service import profile_db, run_store, kms_catalog, job_store, stats_service, key_history
 from service.run_log import RunLog, plain_error
 from Agents import architecture_agent
 from Agents.apm_resolver_agent import resolve_apm_schema
@@ -362,25 +362,45 @@ def _reused_result(screen_id: str, data: dict) -> ScreenResult:
 
 
 async def _existing_context(request: GenerateRequest, ctx: dict) -> dict:
-    """"Add rows" to a screen that already has data: the sample of its existing rows and every identifier/name value
-    already used, so the generator continues from them and the dedup step checks against them. {} when the mode is
-    not "add" or the screen has no data yet (then it is a first generation). Never raises."""
-    if request.profile.mode != "add":
-        return {}
+    """What the generator must know about data that already exists for this screen.
+
+    1. "Add rows" mode: the sample of the screen's existing rows and every identifier/name value already used, so the
+       generator continues from them (existing_rows, existing_total, existing_version, existing_values).
+    2. EVERY mode (including a new version): the unique-key (identifier) values that were already generated or pushed
+       for this screen in earlier versions and earlier generations. They are returned as existing_values too, so the
+       generator is told not to reuse them and the dedup step renumbers any that slip through.
+    {} when there is nothing to report. Never raises."""
+    out: dict = {}
+    screen_name = ctx.get("screen_name")
+    if request.profile.mode == "add":
+        try:
+            key = profile_db.screen_key(ctx.get("screen_id"), screen_name)
+            sample = await run_store.stored_screen_rows_sample(request.profile.id, key, existing_sample_rows())
+            if sample and sample["rows"]:
+                names = [f["field_name"] for f in ctx["fields"] if f.get("kind") in ("identifier", "name")]
+                values = await run_store.used_identifier_values(request.profile.id, key, names)
+                out = {
+                    "existing_rows": sample["rows"], "existing_total": sample["total"],
+                    "existing_version": sample["version_no"], "existing_values": values,
+                }
+        except Exception:  # noqa: BLE001
+            logger.exception("generate: could not read the existing rows of %s -- generating without them", screen_name)
+            out = {}
+
     try:
-        key = profile_db.screen_key(ctx.get("screen_id"), ctx.get("screen_name"))
-        sample = await run_store.stored_screen_rows_sample(request.profile.id, key, existing_sample_rows())
-        if not sample or not sample["rows"]:
-            return {}
-        names = [f["field_name"] for f in ctx["fields"] if f.get("kind") in ("identifier", "name")]
-        values = await run_store.used_identifier_values(request.profile.id, key, names)
-        return {
-            "existing_rows": sample["rows"], "existing_total": sample["total"],
-            "existing_version": sample["version_no"], "existing_values": values,
-        }
+        id_names = key_history.identifier_field_names(ctx["fields"])
+        history = await key_history.used_identifiers(request.profile.id, ctx.get("screen_id"), screen_name, id_names) if id_names else {}
+        if history:
+            merged: dict[str, dict[str, str]] = {}
+            for name, vals in (out.get("existing_values") or {}).items():
+                merged.setdefault(name, {}).update({key_history.norm(v): v for v in vals if v is not None})
+            for name, vals in history.items():
+                merged.setdefault(name, {}).update({key_history.norm(v): v for v in vals if v is not None})
+            out["existing_values"] = {name: list(vals.values()) for name, vals in merged.items()}
+            out["history_identifier_count"] = sum(len(v) for v in history.values())
     except Exception:  # noqa: BLE001
-        logger.exception("generate: could not read the existing rows of %s -- generating without them", ctx.get("screen_name"))
-        return {}
+        logger.exception("generate: could not read the unique-key history of %s -- generating without it", screen_name)
+    return out
 
 
 async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
@@ -591,7 +611,7 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
             log.info(n, sname)
         existing = await _existing_context(request, ctx)
         if request.profile.mode == "add":
-            if existing:
+            if existing.get("existing_rows"):
                 n_used = sum(len(v) for v in existing["existing_values"].values())
                 log.info(
                     f"Adding to v{existing['existing_version']} ({existing['existing_total']} row(s) now): "
@@ -600,6 +620,11 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
                 )
             else:
                 log.info("No data stored for this screen yet, so this creates v1.", sname)
+        if existing.get("history_identifier_count"):
+            log.info(
+                f"History: {existing['history_identifier_count']} unique-key value(s) were already generated or pushed for this screen; "
+                "they are not reused (new keys continue after them).", sname,
+            )
         log.info(f"Generating {want_rows} row(s)" + (f" using {len(parent_values)} linked field(s)" if parent_values else "") + ".", sname)
         screen_started = time.monotonic()
 
@@ -616,7 +641,7 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
             "apm_type_hints": apm_resolution.get("scalar_fields", {}) if apm_ready else {},
             "entity_assignment_map": entity_assignment_maps.get(ctx["module"], {}),
             "parent_values": parent_values,
-            **existing,
+            **{k: v for k, v in existing.items() if k != "history_identifier_count"},
         }
 
         try:
@@ -652,13 +677,12 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
         else:
             log.info(f"Generated {len(rows)} row(s) in {len(batches)} batch(es) ({', '.join(map(str, batches))}) in {took}s.", sname)
         if final_state.get("dedup_renamed"):
-            log.info(f"{final_state['dedup_renamed']} duplicate identifier value(s) were renamed to keep them unique"
-                     + (" (including values already stored)." if existing else "."), sname)
+            log.info(f"{final_state['dedup_renamed']} identifier value(s) were already used (earlier in this batch or in history) and were renumbered to keep them unique.", sname)
         if plan and ctx.get("screen_id"):
             # Child screens may point at any row of this screen. When rows are being added to existing data, that
             # includes the rows that were already there (not only the new ones).
             source_rows = rows
-            if existing:
+            if existing.get("existing_rows"):
                 already = await run_store.stored_screen_data(request.profile.id, [ctx["screen_id"]], max_rows=MAX_REUSED_ROWS)
                 source_rows = ((already.get(_up(ctx["screen_id"])) or {}).get("rows") or []) + rows
             sources[_up(ctx["screen_id"])] = {"name": ctx["screen_name"], "fields": ctx["fields"], "rows": source_rows}
@@ -713,6 +737,8 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
     meta["logs"] = list(log.entries)
     storage = await run_store.save_run(request.profile.id, meta, to_store)
     if storage.get("saved"):
+        # remember every unique-key value of this generation, so the next one never reuses it
+        await key_history.record_generated(request.profile.id, to_store)
         for sc in storage.get("screens") or []:
             if sc["action"] == "new_version":
                 log.info(f"Stored as a new version: v{sc['version_no']} ({sc['rows_added']} row(s)).", sc["screen"])
@@ -864,6 +890,15 @@ async def save_row(request: SaveRowRequest, raw_request: Request):
         "save-row: screen=%r db=%r user=%r -> %s ok=%s",
         request.screen, login.get("DatabaseName"), login.get("UserCode"), result.get("url"), result["ok"],
     )
+
+    # remember what APM now holds: accepted rows, and values APM itself says already exist
+    if result["ok"]:
+        await key_history.record_pushed(request.profile_id, request.screen_id, request.screen, request.row)
+    else:
+        await key_history.record_duplicate_from_error(
+            request.profile_id, request.screen_id, request.screen, request.row,
+            f"{result.get('error') or ''} {result.get('detail') or ''}",
+        )
 
     return SaveRowResponse(
         ok=result["ok"], status_code=result["status_code"],

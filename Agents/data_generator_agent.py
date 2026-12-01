@@ -216,14 +216,18 @@ def _build_user_message(state: dict) -> str:
             "the rules in the instructions for adding to existing data):"
         )
         parts.append(json.dumps(_fit_sample(existing_rows), default=str))
-        used = _used_values_for_prompt(state.get("existing_values") or {})
-        if used:
-            parts.append("")
-            parts.append(
-                "used_values (identifier and name values that are ALREADY stored for this screen. Never reuse any of "
-                "them. \"latest\" lists the highest ones: continue numbering and code sequences after them):"
-            )
-            parts.append(json.dumps(used))
+
+    # Unique keys already used: stored rows when adding, and (in every mode, a new version included) everything that
+    # earlier generations and pushes already took. Keys that are taken are rejected by the target system.
+    used = _used_values_for_prompt(state.get("existing_values") or {})
+    if used:
+        parts.append("")
+        parts.append(
+            "used_values (identifier / unique-key values that were ALREADY generated or stored for this screen. Never "
+            "reuse any of them, in any letter case. \"latest\" lists the highest ones: continue numbering and code "
+            "sequences after them, keeping the same prefix, separator and number of digits):"
+        )
+        parts.append(json.dumps(used))
 
     already = state.get("already_generated") or {}
     if already:

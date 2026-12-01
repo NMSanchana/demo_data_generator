@@ -247,6 +247,8 @@ class SaveRowRequest(BaseModel):
     module: str = Field(..., description="Module name as submitted to /generate")
     screen: str = Field(..., description="Screen name whose row this is")
     row:    dict[str, Any] = Field(..., description="A single generated/edited preview row")
+    profile_id: str | None = Field(None, description="The profile the row belongs to (used to remember pushed unique keys)")
+    screen_id:  str | None = Field(None, description="The screen's KMS id (used to remember pushed unique keys)")
 
 
 class SaveRowResponse(BaseModel):

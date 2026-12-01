@@ -130,6 +130,24 @@ CREATE TABLE IF NOT EXISTS ddpa_profile_stats (
     updated_at             TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- ── Unique-key history ───────────────────────────────────────────────────────
+-- Every identifier / unique-key value (DomainCode, SkillCode ...) the app has generated, pushed to APM, or learned is
+-- already taken in APM. The generator reads this before generating so it never hands out a value twice, whichever
+-- profile or version asks. source: generated | pushed | apm_duplicate (APM itself said the value exists).
+-- value_norm (trimmed, lower case) is what is compared, because the APM database ignores case.
+CREATE TABLE IF NOT EXISTS ddpa_used_keys (
+    id          BIGSERIAL PRIMARY KEY,
+    screen_key  TEXT NOT NULL,
+    field_name  TEXT NOT NULL,
+    value       TEXT NOT NULL,
+    value_norm  TEXT NOT NULL,
+    source      TEXT NOT NULL DEFAULT 'generated',
+    profile_id  TEXT,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (screen_key, field_name, value_norm, source)
+);
+CREATE INDEX IF NOT EXISTS ix_ddpa_used_keys_lookup ON ddpa_used_keys (screen_key, field_name);
+
 -- One note so the history does not look empty; changes made before this existed were not recorded and are not invented.
 INSERT INTO ddpa_audit_log (entity_type, entity_id, entity_name, action, summary)
 SELECT 'system', 'history', 'Change history', 'created',

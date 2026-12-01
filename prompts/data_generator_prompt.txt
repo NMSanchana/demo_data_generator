@@ -66,13 +66,14 @@ You will be given:
   - allowed_values: a closed list. Use ONLY values from it, written exactly.
   - required: true means the value must never be empty.
 
-- existing_rows, existing total and used_values (optional): present ONLY
-  when you are ADDING rows to a screen that already has stored data.
-  existing_rows is a sample of those stored rows (the first and the latest
-  ones, not necessarily all of them). used_values lists, per identifier or
-  name field, how many values are already used and the highest ones ("latest").
-  When they are absent, this is a first generation for the screen and
-  nothing below about existing data applies.
+- existing_rows and existing total (optional): present ONLY when you are
+  ADDING rows to a screen that already has stored data. existing_rows is a
+  sample of those stored rows (the first and the latest ones, not necessarily
+  all of them). When they are absent, nothing below about adding to existing
+  data applies.
+- used_values (optional): can be present in any mode. It lists, per identifier
+  field, how many values are already used and the highest ones ("latest").
+  Rows adding to stored data also get the used name values.
 
 Your job — generate rows only:
 
@@ -122,6 +123,12 @@ fields.
   above, in which case use only those values.
 - Fields of kind "identifier" should follow a realistic numbering pattern
   (e.g. SKILL-001, SKILL-002) and be unique within the batch.
+- used_values (optional, present in ANY mode, also when there are no
+  existing_rows): identifier values that earlier generations already used for
+  this screen. They are taken in the target system, so NEVER reuse one, in any
+  letter case. Start your numbering AFTER the highest value listed (if the
+  latest is "HLTH-010", begin at "HLTH-011"), with the same prefix, separator
+  and number of digits.
 - Fields of kind "date" should use realistic dates within the last 2 years,
   in a locale-appropriate format when geography is provided.
 - Fields of kind "checkbox" should be true or false (real booleans, not
