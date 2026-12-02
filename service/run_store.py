@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 import asyncpg
 
 from service import audit_service, profile_db, profiles_service, stats_service
+from service.postgres_client import get_pool
 from service.profile_db import screen_key
 
 logger = logging.getLogger(__name__)
@@ -689,6 +690,147 @@ async def set_current_version(profile_id: str, screen: str, version_no: int) -> 
     except Exception:  # noqa: BLE001
         logger.exception("run_store: restored v%s of %s but could not update the history/summary", version_no, screen)
     return result
+
+
+# ══ deleting generated data ═══════════════════════════════════════════════════
+#
+# What a delete does, and does not do:
+#   - It removes the stored ROWS (and the screen versions that held them) from the profile's own database.
+#   - The generation EVENTS (the history of what each Generate click did) are kept; they simply no longer point at the
+#     deleted versions.
+#   - Rows already pushed to APM stay in APM, and their unique keys stay remembered (ddpa_used_keys, source "pushed" /
+#     "apm_duplicate"), because APM still holds them.
+#   - Unique keys that were only GENERATED (never pushed) are forgotten once the screen has no data left in this profile,
+#     so a fresh generation starts again from the beginning instead of skipping numbers forever.
+
+
+async def _forget_generated_keys(profile_id: str, screen_keys: list[str] | None) -> int:
+    """Forget the generated-only unique keys of this profile: for the given screens, or (None) for every screen.
+    Never raises; returns how many were forgotten."""
+    try:
+        async with get_pool().acquire() as conn:
+            if screen_keys is None:
+                done = await conn.execute(
+                    "DELETE FROM ddpa_used_keys WHERE profile_id = $1 AND source = 'generated'", profile_id
+                )
+            else:
+                done = await conn.execute(
+                    "DELETE FROM ddpa_used_keys WHERE profile_id = $1 AND source = 'generated' AND screen_key = ANY($2::text[])",
+                    profile_id, screen_keys,
+                )
+        return int(str(done).split()[-1])
+    except Exception:  # noqa: BLE001
+        logger.exception("run_store: could not forget the generated unique keys of profile %s", profile_id)
+        return 0
+
+
+async def _after_delete(profile_id: str, *, entity_id: str | None, entity_name: str, summary: str, meta: dict) -> None:
+    """History entry + refreshed summary numbers in the main database. Best effort: the delete itself is already done."""
+    try:
+        profile = await profiles_service.get_profile(profile_id)
+        await audit_service.log(
+            entity_type="generation", action="deleted", profile_id=profile_id,
+            entity_id=entity_id, entity_name=entity_name, summary=summary,
+            meta={**meta, "profile_name": (profile or {}).get("name")},
+        )
+        await stats_service.sync_profile(profile_id, [])
+    except Exception:  # noqa: BLE001
+        logger.exception("run_store: deleted data of profile %s but could not update the history/summary", profile_id)
+
+
+async def delete_screen_version(profile_id: str, screen: str, version_no: int) -> dict:
+    """Delete ONE version of a screen (its rows go with it). If it was the current version, the newest remaining
+    version becomes current. Returns {"ok", "screen", "screen_key", "version_no", "rows_deleted", "remaining_versions",
+    "new_current_version_no", "keys_forgotten", "error"}."""
+    pool = await _profile_pool(profile_id)
+    if pool is None:
+        return {"ok": False, "error": "This profile has no database yet."}
+    new_current = None
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", _ADVISORY_LOCK_KEY)
+            key = await _find_key(conn, screen)
+            target = None if key is None else await conn.fetchrow(
+                "SELECT id, screen, screen_id, is_current FROM dd_screen_versions WHERE screen_key = $1 AND version_no = $2",
+                key, int(version_no),
+            )
+            if target is None:
+                return {"ok": False, "error": f"Version v{version_no} of this screen was not found."}
+            rows_deleted = int(await conn.fetchval("SELECT COUNT(*) FROM dd_rows WHERE screen_version_id = $1", target["id"]) or 0)
+            await conn.execute("DELETE FROM dd_screen_versions WHERE id = $1", target["id"])  # its rows cascade
+            if target["is_current"]:
+                new_current = await conn.fetchval(
+                    "UPDATE dd_screen_versions SET is_current = TRUE, updated_at = NOW() WHERE id = ("
+                    "  SELECT id FROM dd_screen_versions WHERE screen_key = $1 ORDER BY version_no DESC LIMIT 1"
+                    ") RETURNING version_no",
+                    key,
+                )
+            remaining = int(await conn.fetchval("SELECT COUNT(*) FROM dd_screen_versions WHERE screen_key = $1", key) or 0)
+
+    keys_forgotten = 0
+    if remaining == 0:
+        keys_forgotten = await _forget_generated_keys(profile_id, [key, str(target["screen"]).strip().upper()])
+    await _after_delete(
+        profile_id, entity_id=key, entity_name=target["screen"],
+        summary=f"Deleted v{version_no} of '{target['screen']}' ({rows_deleted} row(s))"
+                + (f"; v{new_current} is now the current version." if new_current else "."),
+        meta={"screen_key": key, "version_no": int(version_no), "rows_deleted": rows_deleted, "remaining_versions": remaining},
+    )
+    return {"ok": True, "screen": target["screen"], "screen_key": key, "version_no": int(version_no),
+            "rows_deleted": rows_deleted, "remaining_versions": remaining, "new_current_version_no": new_current,
+            "keys_forgotten": keys_forgotten}
+
+
+async def delete_screen_versions(profile_id: str, screen: str) -> dict:
+    """Delete EVERY version of one screen: the screen has no data in this profile afterwards."""
+    pool = await _profile_pool(profile_id)
+    if pool is None:
+        return {"ok": False, "error": "This profile has no database yet."}
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", _ADVISORY_LOCK_KEY)
+            key = await _find_key(conn, screen)
+            if key is None:
+                return {"ok": False, "error": "This screen has no stored data."}
+            name = await conn.fetchval("SELECT screen FROM dd_screen_versions WHERE screen_key = $1 ORDER BY version_no DESC LIMIT 1", key)
+            versions = int(await conn.fetchval("SELECT COUNT(*) FROM dd_screen_versions WHERE screen_key = $1", key) or 0)
+            rows_deleted = int(await conn.fetchval(
+                "SELECT COUNT(*) FROM dd_rows r JOIN dd_screen_versions v ON v.id = r.screen_version_id WHERE v.screen_key = $1", key) or 0)
+            await conn.execute("DELETE FROM dd_screen_versions WHERE screen_key = $1", key)
+
+    keys_forgotten = await _forget_generated_keys(profile_id, [key, str(name).strip().upper()])
+    await _after_delete(
+        profile_id, entity_id=key, entity_name=name,
+        summary=f"Deleted all {versions} version(s) of '{name}' ({rows_deleted} row(s)).",
+        meta={"screen_key": key, "versions_deleted": versions, "rows_deleted": rows_deleted},
+    )
+    return {"ok": True, "screen": name, "screen_key": key, "versions_deleted": versions,
+            "rows_deleted": rows_deleted, "keys_forgotten": keys_forgotten}
+
+
+async def clear_profile_data(profile_id: str) -> dict:
+    """Delete ALL generated data of a profile: every version of every screen. The profile, its database, its settings and
+    its generation history stay."""
+    pool = await _profile_pool(profile_id)
+    if pool is None:
+        return {"ok": False, "error": "This profile has no database yet."}
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", _ADVISORY_LOCK_KEY)
+            screens = int(await conn.fetchval("SELECT COUNT(DISTINCT screen_key) FROM dd_screen_versions") or 0)
+            versions = int(await conn.fetchval("SELECT COUNT(*) FROM dd_screen_versions") or 0)
+            rows_deleted = int(await conn.fetchval("SELECT COUNT(*) FROM dd_rows") or 0)
+            await conn.execute("DELETE FROM dd_screen_versions")           # their rows cascade
+            await conn.execute("DELETE FROM dd_rows WHERE screen_version_id IS NULL")  # rows left over from before versions per screen
+
+    keys_forgotten = await _forget_generated_keys(profile_id, None)
+    await _after_delete(
+        profile_id, entity_id=profile_id, entity_name="All screens",
+        summary=f"Deleted all generated data: {screens} screen(s), {versions} version(s), {rows_deleted} row(s).",
+        meta={"screens_deleted": screens, "versions_deleted": versions, "rows_deleted": rows_deleted},
+    )
+    return {"ok": True, "screens_deleted": screens, "versions_deleted": versions,
+            "rows_deleted": rows_deleted, "keys_forgotten": keys_forgotten}
 
 
 # ══ reading: generation events (what the old "runs" listing returned) ═════════

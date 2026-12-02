@@ -110,6 +110,11 @@ def code_field_names(fields: list[dict]) -> set[str]:
     return {f["field_name"] for f in fields or [] if f.get("kind") == "identifier"}
 
 
+def unique_field_names(fields: list[dict]) -> set[str]:
+    """Fields whose values must stay unique: identifiers, and fields learned to be unique keys (marked "unique")."""
+    return {f["field_name"] for f in fields or [] if f.get("kind") == "identifier" or f.get("unique")}
+
+
 # ---------------------------------------------------------------------------
 # Fitting a value into a limit
 # ---------------------------------------------------------------------------
@@ -160,11 +165,17 @@ def fit_value(field_name: str, value, limit: int | None, code_like: bool | None 
     return fit_code(value, limit) if is_code else fit_text(value, limit)
 
 
-def fit_rows(rows: list[dict], limits: dict[str, int], code_fields: set[str] | None = None) -> list[str]:
+def fit_rows(
+    rows: list[dict],
+    limits: dict[str, int],
+    code_fields: set[str] | None = None,
+    unique_fields: set[str] | None = None,
+) -> list[str]:
     """Fits every over-long text value of `rows` IN PLACE. Fitted code values are kept unique inside the batch.
     Returns one plain note per changed value (for the run log)."""
     notes: list[str] = []
     code_fields = code_fields or set()
+    unique_fields = unique_fields or set()
     for field, limit in (limits or {}).items():
         if not limit or limit < 1:
             continue
@@ -179,7 +190,7 @@ def fit_rows(rows: list[dict], limits: dict[str, int], code_fields: set[str] | N
         if not changed:
             continue
         # a shortened code must not collide with another row's value of the same field
-        if any(field in code_fields or looks_like_code(field, n) for _, _, n in changed):
+        if field in unique_fields or any(field in code_fields or looks_like_code(field, n) for _, _, n in changed):
             counts: dict[str, int] = {}
             for r in rows:
                 k = str(r.get(field)).strip().lower()
@@ -188,11 +199,12 @@ def fit_rows(rows: list[dict], limits: dict[str, int], code_fields: set[str] | N
                 k = new.strip().lower()
                 if counts.get(k, 0) <= 1:
                     continue
-                base = _SEPARATORS.sub("", new)
+                as_code = field in code_fields or looks_like_code(field, new)
+                base = _SEPARATORS.sub("", new) if as_code else new
                 n = 1
                 while True:
-                    suffix = str(n)
-                    cand = base[: max(0, limit - len(suffix))] + suffix
+                    suffix = str(n) if as_code else f" {n}"
+                    cand = base[: max(0, limit - len(suffix))].rstrip() + suffix
                     if counts.get(cand.lower(), 0) == 0:
                         break
                     n += 1

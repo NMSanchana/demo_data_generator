@@ -76,6 +76,8 @@ You will be given:
   - allowed_values: a closed list. Use ONLY values from it, written exactly. Never invent a value for a field that has
     allowed_values or an assigned option, even a plausible-sounding one.
   - required: true means the value must never be empty.
+  - unique: true means the field is a UNIQUE KEY in the real database: no two rows may have the same value, and none
+    may repeat a value listed in used_values. Give every row a different value.
 
 - existing_rows and existing total (optional): present ONLY when you are
   ADDING rows to a screen that already has stored data. existing_rows is a

@@ -147,6 +147,45 @@ async def set_current_screen_version(body: dict):
     return result
 
 
+@router.post("/DeleteScreenVersion")
+async def delete_screen_version(body: dict):
+    """Delete ONE version of a screen and its rows. Body: {profile_id, screen, version_no}."""
+    profile_id, screen, version_no = body.get("profile_id"), body.get("screen"), body.get("version_no")
+    if not profile_id or not screen or not isinstance(version_no, int):
+        raise HTTPException(status_code=422, detail="profile_id, screen and version_no are required")
+    await _require_profile(profile_id)
+    result = await run_store.delete_screen_version(profile_id, screen, version_no)
+    if not result.get("ok"):
+        raise HTTPException(status_code=404, detail=result.get("error") or "Version not found")
+    return result
+
+
+@router.post("/DeleteScreenVersions")
+async def delete_screen_versions(body: dict):
+    """Delete EVERY version of a screen (all its generated data in this profile). Body: {profile_id, screen}."""
+    profile_id, screen = body.get("profile_id"), body.get("screen")
+    if not profile_id or not screen:
+        raise HTTPException(status_code=422, detail="profile_id and screen are required")
+    await _require_profile(profile_id)
+    result = await run_store.delete_screen_versions(profile_id, screen)
+    if not result.get("ok"):
+        raise HTTPException(status_code=404, detail=result.get("error") or "Screen not found")
+    return result
+
+
+@router.post("/ClearProfileData")
+async def clear_profile_data(body: dict):
+    """Delete ALL generated data of a profile (every screen, every version). Body: {profile_id}."""
+    profile_id = body.get("profile_id")
+    if not profile_id:
+        raise HTTPException(status_code=422, detail="profile_id is required")
+    await _require_profile(profile_id)
+    result = await run_store.clear_profile_data(profile_id)
+    if not result.get("ok"):
+        raise HTTPException(status_code=404, detail=result.get("error") or "Profile database not found")
+    return result
+
+
 @router.get("/GetCurrentBundle/{profile_id}")
 async def get_current_bundle(profile_id: str):
     """Download the profile's current data (the current version of every screen, all rows) as a JSON file."""

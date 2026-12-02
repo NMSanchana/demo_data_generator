@@ -28,7 +28,9 @@ def dedup_identifiers(
     A value that is already taken is renumbered in code, continuing the pattern it already follows:
     HLTH-001 with HLTH-001..HLTH-010 taken becomes HLTH-011 (same prefix, same zero padding). A value with no number in
     it gets "-2", "-3" ... appended instead. The first row to use a free value keeps it; only the duplicates change."""
-    identifier_field_names = [f["field_name"] for f in fields if f.get("kind") == "identifier"]
+    # identifiers, and fields learned to be unique keys from APM's own errors (marked "unique", e.g. UOMName)
+    identifier_field_names = [f["field_name"] for f in fields if f.get("kind") == "identifier" or f.get("unique")]
+    code_like = {f["field_name"] for f in fields if f.get("kind") == "identifier"}
     if not identifier_field_names:
         return rows
     existing_values = existing_values or {}
@@ -77,11 +79,12 @@ def dedup_identifiers(
                         break
                 highest[k] = n
             else:
+                sep = "-" if field_name in code_like else " "   # codes get "-2", names read naturally: "Kilograms 2"
                 n = 2
-                candidate = f"{original}-{n}"
+                candidate = f"{original}{sep}{n}"
                 while _norm(candidate) in taken:
                     n += 1
-                    candidate = f"{original}-{n}"
+                    candidate = f"{original}{sep}{n}"
             logger.info("identifier_dedup_pass: %r already used in field %r -- renumbered to %r", original, field_name, candidate)
             row[field_name] = candidate
             taken.add(_norm(candidate))

@@ -183,6 +183,20 @@ CREATE TABLE IF NOT EXISTS ddpa_column_limits (
     PRIMARY KEY (schema_norm, field_norm)
 );
 
+-- ── Learned unique fields ───────────────────────────────────────────────────
+-- Unique keys are not only codes: UOM also has UNIQUE KEY UKMUOM_UOMNAME. When APM rejects a push as a duplicate, the
+-- field that held the colliding value is remembered here (see service/unique_fields.py), so every later generation
+-- treats it as a unique key: its values are remembered, kept out of the prompt, and de-duplicated.
+CREATE TABLE IF NOT EXISTS ddpa_unique_fields (
+    schema_norm      TEXT NOT NULL,
+    field_norm       TEXT NOT NULL,
+    schema_name      TEXT,
+    field_name       TEXT,
+    constraint_name  TEXT,
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (schema_norm, field_norm)
+);
+
 -- One note so the history does not look empty; changes made before this existed were not recorded and are not invented.
 INSERT INTO ddpa_audit_log (entity_type, entity_id, entity_name, action, summary)
 SELECT 'system', 'history', 'Change history', 'created',

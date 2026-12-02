@@ -24,7 +24,7 @@ APM is never queried here (by design): history only.
 import logging
 import re
 
-from service import run_store
+from service import column_limits, run_store, unique_fields
 from service.postgres_client import get_pool
 from service.profile_db import screen_key
 from tools.schema_parser import _classify_by_name
@@ -48,12 +48,32 @@ def screen_keys(screen_id: str | None, screen_name: str | None) -> list[str]:
 
 
 def identifier_field_names(fields: list[dict]) -> list[str]:
-    return [f["field_name"] for f in (fields or []) if f.get("kind") == "identifier" and f.get("field_name")]
+    """The fields whose values are remembered and kept out of the next generation: identifiers (…Code, …Id, …No),
+    fields learned to be unique keys from APM's own errors (marked "unique", e.g. UOMName), and plain name fields that do
+    not point at a parent screen (a lookup's display name repeats on purpose, so it is left out)."""
+    out = []
+    for f in fields or []:
+        name = f.get("field_name")
+        if not name:
+            continue
+        if f.get("kind") == "identifier" or f.get("unique") or (f.get("kind") == "name" and not f.get("fk_table")):
+            out.append(name)
+    return out
 
 
-def identifier_names_in_row(row: dict) -> list[str]:
-    """Used when only a row is known (the push): which of its fields look like identifiers (…Code, …Id, …No)."""
-    return [k for k in row if isinstance(k, str) and _classify_by_name(k, "") == "identifier"]
+def identifier_names_in_row(row: dict, learned_unique: set[str] | None = None, lookup_fields: set[str] | None = None) -> list[str]:
+    """Used when only a row is known (the push): which of its fields hold unique-key values: identifiers, fields learned
+    to be unique (learned_unique = normalised names), and plain name fields that are not lookups (lookup_fields)."""
+    learned_unique = learned_unique or set()
+    lookup_fields = lookup_fields or set()
+    out = []
+    for k in row:
+        if not isinstance(k, str):
+            continue
+        kind = _classify_by_name(k, "")
+        if kind == "identifier" or column_limits.norm(k) in learned_unique or (kind == "name" and k not in lookup_fields):
+            out.append(k)
+    return out
 
 
 # ── reading ──────────────────────────────────────────────────────────────────
@@ -135,10 +155,13 @@ async def record_generated(profile_id: str, results: list) -> None:
         logger.exception("key_history: could not record the generated identifiers of profile %s", profile_id)
 
 
-async def record_pushed(profile_id: str | None, screen_id: str | None, screen_name: str, row: dict) -> None:
-    """Remember the identifier values of a row that APM accepted. Never raises."""
+async def record_pushed(
+    profile_id: str | None, screen_id: str | None, screen_name: str, row: dict,
+    learned_unique: set[str] | None = None, lookup_fields: set[str] | None = None,
+) -> None:
+    """Remember the unique-key values of a row that APM accepted. Never raises."""
     try:
-        values = {n: [row.get(n)] for n in identifier_names_in_row(row)}
+        values = {n: [row.get(n)] for n in identifier_names_in_row(row, learned_unique, lookup_fields)}
         await _record(profile_id, screen_key(screen_id, screen_name), values, "pushed")
     except Exception:  # noqa: BLE001
         logger.exception("key_history: could not record the pushed identifiers of %s", screen_name)
@@ -147,19 +170,22 @@ async def record_pushed(profile_id: str | None, screen_id: str | None, screen_na
 _DUP_VALUE = re.compile(r"duplicate key value is \(([^)]*)\)", re.IGNORECASE)
 
 
-async def record_duplicate_from_error(profile_id: str | None, screen_id: str | None, screen_name: str, row: dict, message: str) -> None:
-    """APM said a value already exists (UNIQUE KEY violation): remember it, so it is never generated again.
-    The value is read from the message ("The duplicate key value is (HLTH-001)") and matched to the row's
-    identifier fields. Never raises."""
+async def record_duplicate_from_error(
+    profile_id: str | None, screen_id: str | None, screen_name: str, row: dict, message: str, schema_name: str | None = None,
+) -> None:
+    """APM said a value already exists (UNIQUE KEY violation): remember it, so it is never generated again, and remember
+    WHICH FIELD is a unique key, so every later generation treats it as one. The value is read from the message ("The
+    duplicate key value is (Kilograms)") and matched to the field of the row that holds it (a name as well as a code).
+    Never raises."""
     try:
         if not message or "duplicate key" not in message.lower():
             return
-        m = _DUP_VALUE.search(message)
-        if not m:
-            return
-        dup = {norm(p) for p in m.group(1).split(",")}
-        values = {n: [row.get(n)] for n in identifier_names_in_row(row) if row.get(n) is not None and norm(row.get(n)) in dup}
-        if values and await _record(profile_id, screen_key(screen_id, screen_name), values, "apm_duplicate"):
-            logger.info("key_history: APM reported %s as already used on %s; it will not be generated again", sorted(dup), screen_name)
+        for dup in unique_fields.parse_duplicates([message]):
+            fields = unique_fields.locate_fields(row, dup)
+            values = {f: [row.get(f)] for f in fields if row.get(f) is not None}
+            if values and await _record(profile_id, screen_key(screen_id, screen_name), values, "apm_duplicate"):
+                logger.info("key_history: APM reported %s as already used on %s; it will not be generated again", dup["values"], screen_name)
+            for f in fields:
+                await unique_fields.learn(schema_name, f, dup.get("constraint"))
     except Exception:  # noqa: BLE001
         logger.exception("key_history: could not record the duplicate reported by APM for %s", screen_name)

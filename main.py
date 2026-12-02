@@ -27,7 +27,7 @@ from service.apm_client import execute_save
 from service.apm_session import parse_login, login_warnings
 from service import feature_resolver, relationship_planner, option_plan
 from service.postgres_client import init_pool, close_pool
-from service import profile_db, run_store, kms_catalog, job_store, stats_service, key_history, column_limits
+from service import profile_db, run_store, kms_catalog, job_store, stats_service, key_history, column_limits, unique_fields
 from service.run_log import RunLog, plain_error
 from Agents import architecture_agent
 from Agents.apm_resolver_agent import resolve_apm_schema
@@ -599,6 +599,13 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
         apm_resolution = ctx["apm_resolution"]
         apm_ready = bool(apm_resolution.get("ok"))
 
+        # Fields APM has rejected as duplicates before are unique keys (UOMName, not only UOMCode): mark them, so their
+        # earlier values are remembered, kept out of the prompt and de-duplicated like codes.
+        if apm_ready:
+            flagged = unique_fields.flag_fields(ctx["fields"], await unique_fields.load(apm_resolution.get("schema_name")))
+            if flagged:
+                log.info(f"{flagged} field(s) are known unique keys in APM and are kept unique.", ctx["screen_name"])
+
         parent_values: dict[str, list] = {}
         notes: list[str] = []
         if plan:
@@ -694,7 +701,9 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
             await column_limits.load(apm_resolution.get("schema_name")) if apm_ready else {},
         )
         if row_limits and rows:
-            fitted_notes = column_limits.fit_rows(rows, row_limits, column_limits.code_field_names(ctx["fields"]))
+            fitted_notes = column_limits.fit_rows(
+                rows, row_limits, column_limits.code_field_names(ctx["fields"]), column_limits.unique_field_names(ctx["fields"])
+            )
             for n in fitted_notes[:5]:
                 log.warning(n, sname)
             if len(fitted_notes) > 5:
@@ -900,31 +909,36 @@ async def plan_generation(request: PlanRequest):
 # APM save — explicit, per-row, opt-in
 # ---------------------------------------------------------------------
 
-async def _screen_rules(screen_id: str | None) -> tuple[dict[str, dict[str, object]], dict[str, int]]:
+async def _screen_rules(screen_id: str | None) -> tuple[dict[str, dict[str, object]], dict[str, int], set[str]]:
     """From PIE, in one lookup:
       - {field name: {option label (lower case): the option's real code}}, so a pushed option is the exact code of the
         label shown in the row (2 = Direct Income) and is never guessed by text similarity;
-      - {field name: max characters}, the field's size limit, so a value is never sent longer than its column allows.
-    Both are empty when PIE has nothing."""
+      - {field name: max characters}, the field's size limit, so a value is never sent longer than its column allows;
+      - the names of the fields that point at a parent screen (lookups): their values repeat on purpose, so they are never
+        treated as unique keys.
+    All are empty when PIE has nothing."""
     if not screen_id:
-        return {}, {}
+        return {}, {}, set()
     try:
         info = await kms_catalog.get_screen_fields(screen_id)
     except Exception:  # noqa: BLE001
         logger.exception("save-row: could not read the field rules of %s -- options are matched by label, sizes by APM's own limits", screen_id)
-        return {}, {}
+        return {}, {}, set()
     codes: dict[str, dict[str, object]] = {}
     limits: dict[str, int] = {}
+    lookups: set[str] = set()
     for f in info.get("fields") or []:
+        if f.get("fkTable"):
+            lookups.add(f["name"])
         if f.get("options"):
             codes[f["name"]] = {str(o["label"]).strip().casefold(): o["value"] for o in f["options"]}
         ml = f.get("maxLength")
         if isinstance(ml, int) and not isinstance(ml, bool) and ml > 0:
             limits[f["name"]] = ml
-    return codes, limits
+    return codes, limits, lookups
 
 
-MAX_LIMIT_RETRIES = 6  # APM reports ONE too-long column per attempt, so a row with several needs several attempts
+MAX_FIX_RETRIES = 10  # APM reports ONE problem per attempt (one too-long column, one duplicate key), so a row with several needs several attempts
 
 
 @app.post("/save-row", response_model=SaveRowResponse)
@@ -944,14 +958,31 @@ async def save_row(request: SaveRowRequest, raw_request: Request):
     if not resolution.get("ok"):
         return SaveRowResponse(ok=False, error=resolution.get("error"), login_warnings=login_warnings(login))
 
-    option_codes, kms_limits = await _screen_rules(request.screen_id)
+    option_codes, kms_limits, lookup_fields = await _screen_rules(request.screen_id)
     schema_name = resolution.get("schema_name")
     learned = await column_limits.load(schema_name)
+    overrides: dict[str, str] = {}        # {field: new value} for values that collided with a unique key already in APM
+    originals: dict[str, str] = {}        # {field: the value as generated}, the base for every new variant
+    fix_notes: list[str] = []
 
     async def attempt(res: dict):
         m = await map_row_to_schema(request.row, res["scalar_fields"], request.screen, login, option_codes, learned, kms_limits)
+        for fname, new_value in overrides.items():
+            if fname in m["body"]:
+                m["body"][fname] = new_value
         r = await execute_save(res["path_prefix"], res["endpoint_path"], login_header, m["body"])
         return m, r
+
+    def limit_of(field: str) -> int | None:
+        known = [
+            x for x in (
+                (resolution["scalar_fields"].get(field) or {}).get("maxLength"),
+                kms_limits.get(field),
+                learned.get(column_limits.norm(field)),
+            )
+            if isinstance(x, int) and not isinstance(x, bool) and x > 0
+        ]
+        return min(known) if known else None
 
     mapping, result = await attempt(resolution)
 
@@ -964,24 +995,56 @@ async def save_row(request: SaveRowRequest, raw_request: Request):
             learned = await column_limits.load(schema_name)
             mapping, result = await attempt(resolution)
 
-    # A value too long for its database column: APM names the column and keeps the part that fits, which tells us the
-    # column's width. Remember it (for every user, from now on), fit the row to it and send it again. APM reports one
-    # column per attempt, so this repeats until the row is accepted or the error is of another kind.
-    for _ in range(MAX_LIMIT_RETRIES):
+    # Two kinds of rejection are put right here, because APM says exactly what is wrong and the fix cannot hurt the data:
+    #  1. A value too long for its database column: APM names the column and keeps the part that fits, which tells us the
+    #     column's width. Remember it (for every user, from now on), fit the row to it and send it again.
+    #  2. A value that already exists under a UNIQUE key (UOMName 'Kilograms', not only codes): remember the value and the
+    #     field, give the row a new value ('Kilograms 2') and send it again. The change is reported in adjusted_fields.
+    # APM reports one problem per attempt, so this repeats until the row is accepted or the error is of another kind.
+    attempts_for: dict[str, int] = {}
+    taken_for: dict[str, set[str]] = {}
+    for _ in range(MAX_FIX_RETRIES):
         if result["ok"]:
             break
-        truncations = column_limits.parse_truncations(column_limits.general_errors(result.get("response")))
-        learned_now = False
-        for t in truncations:
+        errors = column_limits.general_errors(result.get("response"))
+        changed = False
+
+        for t in column_limits.parse_truncations(errors):
             field = column_limits.locate_field(mapping["body"], t["column"], t["value"])
             width = len(t["value"])
             if field and width > 0 and learned.get(column_limits.norm(field), width + 1) > width:
                 await column_limits.learn(schema_name, field, width)
                 learned[column_limits.norm(field)] = width
-                learned_now = True
-        if not learned_now:
+                changed = True
+
+        dups = unique_fields.parse_duplicates(errors)
+        if dups:
+            seen_row = {**request.row, **mapping["body"]}
+            await key_history.record_duplicate_from_error(
+                request.profile_id, request.screen_id, request.screen, seen_row, " ".join(errors), schema_name
+            )
+            for dup in dups:
+                for field in unique_fields.locate_fields(mapping["body"], dup):
+                    if field not in taken_for:
+                        used = {}
+                        if request.profile_id:
+                            used = await key_history.used_identifiers(request.profile_id, request.screen_id, request.screen, [field])
+                        taken_for[field] = {key_history.norm(v) for v in used.get(field, [])}
+                    originals.setdefault(field, mapping["body"][field])
+                    attempts_for[field] = attempts_for.get(field, 0) + 1
+                    taken_for[field].add(key_history.norm(mapping["body"][field]))
+                    new_value = unique_fields.variant(field, originals[field], limit_of(field), taken_for[field], attempts_for[field])
+                    if new_value is not None:
+                        overrides[field] = new_value
+                        changed = True
+
+        if not changed:
             break
         mapping, result = await attempt(resolution)
+
+    for fname, new_value in overrides.items():
+        if fname in mapping["body"] and result["ok"]:
+            fix_notes.append(f"{fname}: '{originals.get(fname)}' -> '{new_value}' (the original already exists in APM under a unique key)")
 
     logger.info(
         "save-row: screen=%r db=%r user=%r -> %s ok=%s",
@@ -994,11 +1057,14 @@ async def save_row(request: SaveRowRequest, raw_request: Request):
         for k, v in mapping["body"].items():
             if k in pushed_row and isinstance(v, str) and isinstance(pushed_row[k], str) and pushed_row[k] != v:
                 pushed_row[k] = v  # a value shortened to fit its column: that is the key APM holds now
-        await key_history.record_pushed(request.profile_id, request.screen_id, request.screen, pushed_row)
+        await key_history.record_pushed(
+            request.profile_id, request.screen_id, request.screen, pushed_row,
+            await unique_fields.load(schema_name), lookup_fields,
+        )
     else:
         await key_history.record_duplicate_from_error(
-            request.profile_id, request.screen_id, request.screen, request.row,
-            f"{result.get('error') or ''} {result.get('detail') or ''}",
+            request.profile_id, request.screen_id, request.screen, {**request.row, **mapping["body"]},
+            f"{result.get('error') or ''} {result.get('detail') or ''}", schema_name,
         )
 
     return SaveRowResponse(
@@ -1009,6 +1075,6 @@ async def save_row(request: SaveRowRequest, raw_request: Request):
         unmatched_apm_fields=mapping["unmatched_apm_fields"],
         unmatched_frontend_fields=mapping["unmatched_frontend_fields"],
         filled_from_login=mapping.get("filled_from_login", []),
-        adjusted_fields=mapping.get("adjusted_fields", []),
+        adjusted_fields=[*mapping.get("adjusted_fields", []), *fix_notes],
         login_warnings=login_warnings(login),
     )
