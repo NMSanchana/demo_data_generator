@@ -32,7 +32,7 @@ from typing import Any
 
 import httpx
 
-from service import module_names
+from service import module_names, option_plan
 
 logger = logging.getLogger(__name__)
 
@@ -714,12 +714,10 @@ def _field_info(p: dict) -> dict:
     maxlen = field.get("maxLength") if isinstance(field.get("maxLength"), dict) else {}
     lookup = field.get("lookup") if isinstance(field.get("lookup"), dict) else {}
 
-    allowed: list = []
-    for v in (field.get("allowedValues") if isinstance(field.get("allowedValues"), list) else []):
-        if isinstance(v, dict):
-            v = v.get("label") or v.get("value") or v.get("name")
-        if isinstance(v, (str, int, float)) and not isinstance(v, bool):
-            allowed.append(v)
+    # The real options of the field, with their codes, cleaned (no "Please Select", no repeats) and NOT cut: a closed
+    # list is only closed if the generator and the checks see all of it.
+    options = option_plan.clean_options(field.get("allowedValues") if isinstance(field.get("allowedValues"), list) else [])
+    allowed = [o["label"] for o in options]
 
     legacy = field.get("dataType") or db.get("dataType") or db.get("type") \
         or (field.get("type") if isinstance(field.get("type"), str) else "")
@@ -731,6 +729,10 @@ def _field_info(p: dict) -> dict:
         ml = _int_or_none(maxlen.get("database"))
     visible = field.get("visibleOnScreen")
     fk = db.get("foreignKey") if isinstance(db.get("foreignKey"), dict) else {}
+    # A visible lookup (Account Group, Currency, ...) is only a display field: it has no foreign key of its own, but PIE
+    # records the master it shows in database.lookupDisplay {table, column}. That is the link to the parent screen.
+    shown = db.get("lookupDisplay") if isinstance(db.get("lookupDisplay"), dict) else {}
+    link_field = _s(lookup.get("linkField")).split(",")[0].strip()
 
     return {
         "name": str(p.get("field_name") or "").strip(),
@@ -743,14 +745,17 @@ def _field_info(p: dict) -> dict:
         "typeBackend": _s(ftype.get("backend")),
         "typeDb": db_type,
         "maxLength": ml,
-        "allowedValues": allowed[:30],
+        "allowedValues": allowed,
+        "options": options,
         "lookupSource": _s(lookup.get("source")) or _s(lookup.get("picklist")),
+        "linkField": link_field,
         "table": _norm_table(db.get("table")),
         "column": str(db.get("column") or ""),
         "primaryKey": db.get("primaryKey") is True,
-        # declared database foreign key of this field: which table/column it points at (used by relationship-based generation)
-        "fkTable": _norm_table(fk.get("table")),
-        "fkColumn": str(fk.get("column") or ""),
+        # the master this field points at (used by relationship-based generation): its declared foreign key, else the
+        # master a visible lookup displays. fkColumn is the parent's column holding the shown value.
+        "fkTable": _norm_table(fk.get("table")) or _norm_table(shown.get("table")),
+        "fkColumn": str(fk.get("column") or "") or str(shown.get("column") or ""),
         "required": bool(mand.get("required") or db.get("nullable") is False),
         "dataType": dtype.lower(),
     }
@@ -774,6 +779,15 @@ def select_screen_fields(points: list[dict]) -> dict:
         if i["name"] and i["name"] not in seen:
             seen.add(i["name"])
             infos.append(i)
+
+    # A lookup with no link of its own takes it from the hidden field it fills (AccountGroupName -> AccountGroupId ->
+    # MACCOUNTGROUP). The hidden field is dropped below, but its link is kept here.
+    by_name = {i["name"]: i for i in infos}
+    for i in infos:
+        if not i["fkTable"] and i.get("linkField"):
+            hidden = by_name.get(i["linkField"])
+            if hidden and hidden["fkTable"]:
+                i["fkTable"], i["fkColumn"] = hidden["fkTable"], hidden["fkColumn"]
 
     dropped: list[dict] = []
     candidates = []

@@ -25,7 +25,7 @@ from models import (
 from workflow.graph import generator_graph
 from service.apm_client import execute_save
 from service.apm_session import parse_login, login_warnings
-from service import feature_resolver, relationship_planner
+from service import feature_resolver, relationship_planner, option_plan
 from service.postgres_client import init_pool, close_pool
 from service import profile_db, run_store, kms_catalog, job_store, stats_service, key_history
 from service.run_log import RunLog, plain_error
@@ -552,7 +552,7 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
         picklist_field_names = sorted({
             f["field_name"]
             for c in screen_contexts if c["ok"] and c["module"] == module
-            for f in c["fields"] if f.get("kind") == "picklist"
+            for f in c["fields"] if f.get("kind") == "picklist" and not (f.get("options") or f.get("allowed_values"))
         })
         entity_assignment_maps[module] = await build_entity_assignment_map(
             module=module,
@@ -607,10 +607,21 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
 
         sname = ctx["screen_name"]
         want_rows = feat.row_count or request.row_count or 20
-        job.start_screen(key, want_rows)
+        existing = await _existing_context(request, ctx)
+
+        # Option planning inputs: hierarchy fields that point at this same screen, and the fixed currency set when this
+        # screen IS the currency master (every currency dropdown then cycles through all of them).
+        self_parents = relationship_planner.self_parent_fields(ctx["fields"], ctx.get("screen_id") or "", owners) if owners else {}
+        cur_owner = owners.get(option_plan.currency_table()) if owners else None
+        sid_up = _up(ctx.get("screen_id"))
+        seed_rows = option_plan.currency_set() if (sid_up and (sid_up == cur_owner or sid_up == "ADMIN_CURRENCY") and not existing.get("existing_rows")) else None
+        planned_rows = option_plan.planned_row_count(
+            ctx["fields"], parent_values, want_rows,
+            seed_count=len(seed_rows or []), existing_total=(existing.get("existing_total") or 0) if existing.get("existing_rows") else 0,
+        )
+        job.start_screen(key, planned_rows)
         for n in notes:
             log.info(n, sname)
-        existing = await _existing_context(request, ctx)
         if request.profile.mode == "add":
             if existing.get("existing_rows"):
                 n_used = sum(len(v) for v in existing["existing_values"].values())
@@ -626,7 +637,9 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
                 f"History: {existing['history_identifier_count']} unique-key value(s) were already generated or pushed for this screen; "
                 "they are not reused (new keys continue after them).", sname,
             )
-        log.info(f"Generating {want_rows} row(s)" + (f" using {len(parent_values)} linked field(s)" if parent_values else "") + ".", sname)
+        log.info(f"Generating {planned_rows} row(s)" + (f" using {len(parent_values)} linked field(s)" if parent_values else "") + ".", sname)
+        if planned_rows != want_rows and not seed_rows:
+            log.info(f"{want_rows} row(s) were requested; {planned_rows} are generated so every option combination appears.", sname)
         screen_started = time.monotonic()
 
         initial_state = {
@@ -642,6 +655,8 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
             "apm_type_hints": apm_resolution.get("scalar_fields", {}) if apm_ready else {},
             "entity_assignment_map": entity_assignment_maps.get(ctx["module"], {}),
             "parent_values": parent_values,
+            "self_parent_fields": self_parents,
+            "seed_rows": seed_rows or [],
             **{k: v for k, v in existing.items() if k != "history_identifier_count"},
         }
 
@@ -673,8 +688,11 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
                 log.warning(msg, sname)
         batches = final_state.get("generation_batches") or []
         took = round(time.monotonic() - screen_started, 1)
-        if len(rows) < want_rows:
-            log.warning(f"Only {len(rows)} of {want_rows} requested row(s) were produced (batches: {', '.join(map(str, batches)) or 'none'}).", sname)
+        option_notes = list(final_state.get("option_notes") or [])
+        for n in option_notes:
+            log.info(n, sname)
+        if len(rows) < planned_rows:
+            log.warning(f"Only {len(rows)} of {planned_rows} planned row(s) were produced (batches: {', '.join(map(str, batches)) or 'none'}).", sname)
         else:
             log.info(f"Generated {len(rows)} row(s) in {len(batches)} batch(es) ({', '.join(map(str, batches))}) in {took}s.", sname)
         if final_state.get("dedup_renamed"):
@@ -708,6 +726,7 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
             auto_added=bool(ctx.get("auto_added")),
             auto_added_for=ctx.get("auto_added_for") or [],
             relationship_notes=notes,
+            option_notes=option_notes,
         ), "done", took)
 
     # Store this run in the profile's own database: a new version of each generated screen, or (mode "add") the new
@@ -868,6 +887,23 @@ async def plan_generation(request: PlanRequest):
 # APM save — explicit, per-row, opt-in
 # ---------------------------------------------------------------------
 
+async def _option_codes(screen_id: str | None) -> dict[str, dict[str, object]]:
+    """{field name: {option label (lower case): the option's real code}} from PIE, so a pushed option is the exact code of
+    the label shown in the row (2 = Direct Income) and is never guessed by text similarity. Empty when PIE has nothing."""
+    if not screen_id:
+        return {}
+    try:
+        info = await kms_catalog.get_screen_fields(screen_id)
+    except Exception:  # noqa: BLE001
+        logger.exception("save-row: could not read the option codes of %s -- options are matched by label", screen_id)
+        return {}
+    out: dict[str, dict[str, object]] = {}
+    for f in info.get("fields") or []:
+        if f.get("options"):
+            out[f["name"]] = {str(o["label"]).strip().casefold(): o["value"] for o in f["options"]}
+    return out
+
+
 @app.post("/save-row", response_model=SaveRowResponse)
 async def save_row(request: SaveRowRequest, raw_request: Request):
     login_header = raw_request.headers.get("Login", "")
@@ -885,7 +921,8 @@ async def save_row(request: SaveRowRequest, raw_request: Request):
     if not resolution.get("ok"):
         return SaveRowResponse(ok=False, error=resolution.get("error"), login_warnings=login_warnings(login))
 
-    mapping = await map_row_to_schema(request.row, resolution["scalar_fields"], request.screen, login)
+    option_codes = await _option_codes(request.screen_id)
+    mapping = await map_row_to_schema(request.row, resolution["scalar_fields"], request.screen, login, option_codes)
     result = await execute_save(resolution["path_prefix"], resolution["endpoint_path"], login_header, mapping["body"])
 
     # The remembered location can go stale (endpoint moved). A 404 means "not there": forget it, search again, retry once.
@@ -893,7 +930,7 @@ async def save_row(request: SaveRowRequest, raw_request: Request):
         fresh = await resolve_apm_schema(request.module, request.screen, force_refresh=True, field_hints=row_fields)
         if fresh.get("ok") and fresh["endpoint_path"] != resolution["endpoint_path"]:
             resolution = fresh
-            mapping = await map_row_to_schema(request.row, resolution["scalar_fields"], request.screen, login)
+            mapping = await map_row_to_schema(request.row, resolution["scalar_fields"], request.screen, login, option_codes)
             result = await execute_save(resolution["path_prefix"], resolution["endpoint_path"], login_header, mapping["body"])
 
     logger.info(

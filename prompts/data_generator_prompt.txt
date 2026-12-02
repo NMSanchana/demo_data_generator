@@ -43,6 +43,16 @@ You will be given:
     code). A downstream mapping step converts your chosen label to the
     real numeric code, so do not invent a number yourself here and do not
     pick a label outside that list.
+- assigned_options (optional): the Option Planner already decided, row by row, which REAL option (or parent value) each
+  row carries in each dropdown field, so that every option and every combination appears. Row k of your reply MUST
+  carry exactly the listed values for row k, written exactly as given: never replace one, never "improve" it, never use
+  another option, and never invent an option that is not listed. Fields marked value_comes_from = assigned_options get
+  their value only from here. Write every other field of the row so that it makes sense with those values (a row whose
+  Nature is "Liability" gets a liability-style name, and so on).
+- row_seeds (optional): the screen is a fixed master set (for example the currency master). Row k of your reply IS the
+  record listed for row k: use its code, name and symbol in the matching fields and fit the other fields to it.
+- self_parent_fields (optional): fields that point at another row of this same screen. Write an empty string for them;
+  they are linked to earlier rows after generation.
 - preferred_picklist_values (optional): for some picklist fields, a fixed
   pool of values to choose from — e.g. {"Status": ["Active", "Pending",
   "Closed"]}. When a field name appears here, ONLY use values from that
@@ -63,7 +73,8 @@ You will be given:
     A number/percentage field must be a real JSON number, never text. A percentage
     is a plain number such as 12.5 (no % sign).
   - max_length: the value must never be longer than this many characters.
-  - allowed_values: a closed list. Use ONLY values from it, written exactly.
+  - allowed_values: a closed list. Use ONLY values from it, written exactly. Never invent a value for a field that has
+    allowed_values or an assigned option, even a plausible-sounding one.
   - required: true means the value must never be empty.
 
 - existing_rows and existing total (optional): present ONLY when you are
@@ -87,8 +98,12 @@ dimensions, equally:
 - Follow "shared_facts" exactly, so every screen of the run agrees.
 - Where "conflicts" names a winner, follow the winner.
 - The brief never overrides the field rules below (types, max_length,
-  allowed_values, picklist and parent values): it decides what the content is,
+  allowed_values, assigned_options, row_seeds, picklist and parent values): it decides what the content is,
   not what shape it has.
+- Currency is the one thing the brief must NOT push onto a dropdown: a field that has assigned_options, parent_values or
+  row_seeds takes the currency assigned to the row, even when the brief names a single currency. The brief's currency
+  only applies to amounts and text on rows that carry no assigned currency. Where a row has an assigned currency, keep
+  the row's amounts plausible for that currency.
 
 Generate exactly row_count rows of realistic demo data for the given
 fields.

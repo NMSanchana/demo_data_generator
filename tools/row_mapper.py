@@ -28,10 +28,28 @@ def _stable_index_for_text(value: str, modulus: int) -> int:
     return int(digest, 16) % modulus
 
 
-def _coerce_value(field_name: str, value, field_schema: dict):
+def _coerce_value(field_name: str, value, field_schema: dict, codes: dict | None = None):
     field_schema = field_schema or {}
     field_type = field_schema.get("type")
     field_format = field_schema.get("format")
+
+    # The exact code of the option shown in the row (PIE: 2 = "Direct Income"). Used before any guessing.
+    if codes and isinstance(value, str) and value.strip().casefold() in codes:
+        code = codes[value.strip().casefold()]
+        if field_type == "integer":
+            try:
+                return int(code)
+            except (TypeError, ValueError):
+                pass
+        elif field_type in ("number",):
+            try:
+                return float(code)
+            except (TypeError, ValueError):
+                pass
+        elif field_type == "string":
+            return str(code)
+        else:
+            return code
 
     if field_type == "integer" and isinstance(value, bool):
         return int(value)
@@ -181,7 +199,7 @@ def _fill_system_fields(body: dict, scalar_fields: dict, login: dict | None) -> 
     return filled
 
 
-async def map_row_to_schema(row: dict, scalar_fields: dict, screen_name: str, login: dict | None = None) -> dict:
+async def map_row_to_schema(row: dict, scalar_fields: dict, screen_name: str, login: dict | None = None, option_codes: dict | None = None) -> dict:
     """
     Maps a generated/edited frontend row onto the real APM save schema.
 
@@ -254,7 +272,7 @@ async def map_row_to_schema(row: dict, scalar_fields: dict, screen_name: str, lo
                 missing_required_fields.append(field_name)
             continue
 
-        value = _coerce_value(field_name, row[matched_key], field_schema)
+        value = _coerce_value(field_name, row[matched_key], field_schema, (option_codes or {}).get(matched_key))
         _validate_constraints(field_name, value, field_schema)
 
         if field_schema.get("is_required") and _is_empty(value):

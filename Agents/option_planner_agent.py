@@ -1,0 +1,93 @@
+"""
+Option Planner agent -- first step of the per-screen pipeline.
+
+It looks at the screen's dropdown fields (the real option lists PIE holds) and the fields that point at other screens, and
+decides which combinations of options cannot exist in the real business. Then it hands over a row-by-row assignment: which
+option / parent value each row must carry so that every option, every combination and every parent value is used.
+
+The agent supplies the judgement (which combinations are impossible). The counting (which rows, how many) is
+service/option_plan.py, because a language model miscounts at 100+ rows. If the model call fails the plan is still made,
+just without exclusions.
+"""
+
+import json
+import logging
+import os
+
+from Agents.data_generator_agent import DEFAULT_ROW_COUNT, _ask_llm_json, _load_prompt
+from service import option_plan
+
+logger = logging.getLogger(__name__)
+
+MAX_OPTIONS_SHOWN = 40
+MAX_FIELDS_FOR_EXCLUSIONS = 12  # a screen with more option fields than this is covered pair by pair; no exclusions are asked
+
+
+def _exclusions_enabled() -> bool:
+    return (os.getenv("OPTION_PLANNER_EXCLUSIONS", "true").strip().lower() not in ("0", "false", "no", "off"))
+
+
+async def _ask_exclusions(state: dict, combination: list[dict]) -> list[dict]:
+    payload = {
+        "module": state.get("module"),
+        "screen": state.get("screen"),
+        "fields": [
+            {"field": c["name"], "label": c["label"], "options": c["options"][:MAX_OPTIONS_SHOWN]}
+            for c in combination
+        ],
+    }
+    result = await _ask_llm_json(_load_prompt("option_planner_prompt.txt"), json.dumps(payload), temperature=0.0)
+    if "error" in result:
+        logger.warning("option_planner: model call failed, planning without exclusions: %s", result["error"])
+        return []
+
+    by_name = {c["name"]: {o.casefold(): o for o in c["options"]} for c in combination}
+    clean: list[dict] = []
+    for e in (result.get("exclude") or [])[:40]:
+        if not isinstance(e, dict):
+            continue
+        fixed: dict = {}
+        for k, v in e.items():
+            canon = by_name.get(k, {}).get(str(v).strip().casefold())
+            if canon is not None:
+                fixed[k] = canon
+        if len(fixed) >= 2 and len(fixed) == len(e):
+            clean.append(fixed)
+    if clean:
+        logger.info("option_planner: %d impossible combination rule(s) for %s (%s)", len(clean), state.get("screen"), result.get("reason"))
+    return clean
+
+
+async def option_planner_node(state: dict) -> dict:
+    fields = state.get("generated_fields") or []
+    parent_values = state.get("parent_values") or {}
+    requested = state.get("row_count") or DEFAULT_ROW_COUNT
+    seed_rows = state.get("seed_rows") or None
+    existing_total = (state.get("existing_total") or 0) if state.get("existing_rows") else 0
+    self_parents = state.get("self_parent_fields") or {}
+
+    analysis = option_plan.analyse(fields, parent_values)
+    exclude: list[dict] = []
+    if _exclusions_enabled() and 2 <= len(analysis["combination"]) <= MAX_FIELDS_FOR_EXCLUSIONS and not seed_rows and not existing_total:
+        exclude = await _ask_exclusions(state, analysis["combination"])
+
+    plan = option_plan.plan_assignments(
+        fields, parent_values,
+        requested=requested, exclude=exclude,
+        seed=f"{state.get('module')}|{state.get('screen')}",
+        existing_total=existing_total, seed_rows=seed_rows,
+    )
+    plan["seeds"] = list(seed_rows) if seed_rows else None
+    plan["self_parents"] = dict(self_parents)
+
+    nothing = (
+        not any(plan["assignments"]) and not seed_rows and not self_parents and not plan["raised_from"]
+    )
+    if nothing:
+        return {"option_plan": None}
+
+    logger.info(
+        "option_planner: %s -> %d row(s) (requested %d), mode=%s, %d combination field(s)",
+        state.get("screen"), plan["row_count"], requested, plan["mode"], len(plan["combination_fields"]),
+    )
+    return {"option_plan": plan, "row_count": plan["row_count"], "review_round": 0}

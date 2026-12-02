@@ -332,3 +332,24 @@ def enforce_parent_values(rows: list[dict], parent_values: dict[str, list]) -> i
                 row[field] = allowed[i % len(allowed)]
                 fixed += 1
     return fixed
+
+
+def self_parent_fields(fields: list[dict], own_screen_id: str, owners: dict[str, str]) -> dict[str, str]:
+    """Fields that point at THIS screen's own master (a hierarchy: Account Schedule -> Parent, Account -> Parent).
+    Returns {field name: the field of this screen that holds the value it shows}. Such a field cannot use parent
+    screen values (there is no earlier screen); its rows are linked to each other after generation instead: the
+    first rows are roots, every later row points at an earlier row."""
+    own = _up(own_screen_id)
+    out: dict[str, str] = {}
+    for f in fields:
+        table = str(f.get("fk_table") or "").upper()
+        if not table or owners.get(table) != own:
+            continue
+        want = _norm(f.get("fk_column"))
+        if not want:
+            continue
+        for g in fields:
+            if g["field_name"] != f["field_name"] and _norm(g.get("db_column")) == want:
+                out[f["field_name"]] = g["field_name"]
+                break
+    return out

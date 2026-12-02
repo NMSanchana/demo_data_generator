@@ -196,6 +196,7 @@ def _build_user_message(state: dict) -> str:
         for f in fields
         if f.get("kind") == "picklist" and f["field_name"] in entity_assignment_map
         and f["field_name"] not in parent_values  # a parent's values win over the shared pool
+        and not (f.get("options") or f.get("allowed_values"))  # a field with real options never uses an invented pool
     }
     if relevant_pools:
         parts.append("")
@@ -239,11 +240,61 @@ def _build_user_message(state: dict) -> str:
         )
         parts.append(json.dumps(already))
 
+    if state.get("regenerating"):
+        parts.append("")
+        parts.append(
+            "regenerating: true (an earlier attempt at these rows did not carry the assigned values. Follow assigned_options "
+            "exactly this time)."
+        )
+
+    assigned = state.get("assigned_options") or []
+    if any(assigned):
+        parts.append("")
+        parts.append(
+            "assigned_options (the Option Planner decided which real option or parent value every row carries, so that every "
+            "option and every combination appears. Row k of THIS reply MUST carry exactly the listed value in each listed "
+            "field, written exactly as given (a number stays a number, true/false stay booleans). Never replace it with another "
+            "value. Write every other field so the whole row makes sense with these values):"
+        )
+        parts.append(json.dumps([{"row": k + 1, "values": a} for k, a in enumerate(assigned)], default=str))
+
+    seeds = state.get("row_seeds") or []
+    if any(seeds):
+        parts.append("")
+        parts.append(
+            "row_seeds (this screen is a fixed master set. Row k of THIS reply is exactly the record listed: put its code, "
+            "name and symbol in the matching fields, and fill the other fields so they fit that record):"
+        )
+        parts.append(json.dumps([{"row": k + 1, **(sd or {})} for k, sd in enumerate(seeds)], default=str))
+
+    self_parents = state.get("self_parent_fields") or {}
+    if self_parents:
+        parts.append("")
+        parts.append(
+            "self_parent_fields (these fields point at ANOTHER row of this same screen, a hierarchy. Write an empty string "
+            "for them: they are linked to earlier rows after generation):"
+        )
+        parts.append(json.dumps(sorted(self_parents)))
+
     parts.append("")
     parts.append("fields:")
-    parts.append(json.dumps(fields))
+    parts.append(json.dumps(_prompt_fields(fields, state.get("option_plan"))))
 
     return "\n".join(parts)
+
+
+def _prompt_fields(fields: list[dict], plan: dict | None) -> list[dict]:
+    """The field records as the model sees them. The option lists of fields that have an assignment are left out: the
+    assigned value is the only one the model may use, and a list of 131 options or 125 years per call is only noise."""
+    assigned = set((plan or {}).get("required") or {})
+    out = []
+    for f in fields:
+        g = {k: v for k, v in f.items() if k != "options"}
+        if f["field_name"] in assigned:
+            g.pop("allowed_values", None)
+            g["value_comes_from"] = "assigned_options"
+        out.append(g)
+    return out
 
 
 def _rows_per_call() -> int:
@@ -253,6 +304,70 @@ def _rows_per_call() -> int:
         return max(1, int(os.getenv("ROWS_PER_LLM_CALL", "5")))
     except ValueError:
         return 5
+
+
+async def generate_rows(
+    state: dict,
+    total: int,
+    assignments: list[dict] | None = None,
+    seeds: list[dict | None] | None = None,
+    other_rows: list[dict] | None = None,
+) -> tuple[list[dict], list[int], str | None, str | None]:
+    """Generate `total` rows in batches of ROWS_PER_LLM_CALL.
+
+    assignments[k] / seeds[k] belong to row k of this call (the option values and master record that row must carry).
+    other_rows are rows of the same screen that already exist elsewhere (when only some rows are redone), so identifiers
+    are not repeated. Returns (rows, rows per batch, resolved geography, error). `error` is only set when no row at all
+    could be produced; a later failing batch just ends the loop with the rows already made."""
+    fields = state.get("generated_fields") or []
+    per_call = _rows_per_call()
+    system_prompt = _load_prompt("data_generator_prompt.txt")
+    id_like = [f["field_name"] for f in fields if f.get("kind") in ("identifier", "name")]
+    assignments = assignments or []
+    seeds = seeds or []
+
+    rows: list[dict] = []
+    batches: list[int] = []
+    resolved_geography = None
+    batch_state = dict(state)
+    batch_state.pop("assigned_options", None)
+    batch_state.pop("row_seeds", None)
+
+    while len(rows) < total:
+        want = min(per_call, total - len(rows))
+        batch_state["row_count"] = want
+        batch_state["assigned_options"] = assignments[len(rows):len(rows) + want]
+        batch_state["row_seeds"] = seeds[len(rows):len(rows) + want]
+        known = list(other_rows or []) + rows
+        if known:
+            seen = {n: [str(r[n]) for r in known if r.get(n) is not None] for n in id_like}
+            batch_state["already_generated"] = {n: v for n, v in seen.items() if v}
+
+        result = await _ask_llm_json(system_prompt, _build_user_message(batch_state), temperature=0.8)
+
+        if "error" in result:
+            if rows:
+                logger.warning("generate_rows: a later batch failed (%s) -- keeping the %d row(s) already generated", result["error"], len(rows))
+                break
+            return [], batches, None, result["error"]
+
+        batch = [r for r in (result.get("rows") or []) if isinstance(r, dict)]
+        if not batch:
+            if rows:
+                break
+            return [], batches, None, "Agent returned no rows."
+
+        rows.extend(batch[:want])
+        batches.append(len(batch[:want]))
+        logger.info("generate_rows: batch of %d done (%d/%d rows)", len(batch[:want]), len(rows), total)
+
+        # The first batch resolves the typed place; later batches reuse it unchanged.
+        if state.get("geography") and resolved_geography is None:
+            resolved_geography = result.get("resolved_geography") or state["geography"]
+            batch_state["geography"] = resolved_geography
+            batch_state["geography_already_resolved"] = True
+
+    return rows, batches, resolved_geography, None
 
 
 async def data_generator_agent_node(state: dict) -> dict:
@@ -273,46 +388,30 @@ async def data_generator_agent_node(state: dict) -> dict:
         bool(state.get("apm_type_hints")),
     )
 
-    total = state.get("row_count") or DEFAULT_ROW_COUNT
-    per_call = _rows_per_call()
-    system_prompt = _load_prompt("data_generator_prompt.txt")
-    id_like = [f["field_name"] for f in fields if f.get("kind") in ("identifier", "name")]
-
-    rows: list[dict] = []
-    batches: list[int] = []
-    resolved_geography = None
-    batch_state = dict(state)
-
-    while len(rows) < total:
-        want = min(per_call, total - len(rows))
-        batch_state["row_count"] = want
-        if rows:
-            seen = {n: [str(r[n]) for r in rows if r.get(n) is not None] for n in id_like}
-            batch_state["already_generated"] = {n: v for n, v in seen.items() if v}
-
-        result = await _ask_llm_json(system_prompt, _build_user_message(batch_state), temperature=0.8)
-
-        if "error" in result:
-            if rows:
-                logger.warning("data_generator_agent_node: a later batch failed (%s) -- keeping the %d row(s) already generated", result["error"], len(rows))
-                break
-            return {"generated_rows": [], "resolved_geography": None, "generation_error": result["error"], "generation_batches": batches}
-
-        batch = [r for r in (result.get("rows") or []) if isinstance(r, dict)]
-        if not batch:
-            if rows:
-                break
-            return {"generated_rows": [], "resolved_geography": None, "generation_error": "Agent returned no rows.", "generation_batches": batches}
-
-        rows.extend(batch[:want])
-        batches.append(len(batch[:want]))
-        logger.info("data_generator_agent_node: batch of %d done (%d/%d rows)", len(batch[:want]), len(rows), total)
-
-        # The first batch resolves the typed place; later batches reuse it unchanged.
-        if state.get("geography") and resolved_geography is None:
-            resolved_geography = result.get("resolved_geography") or state["geography"]
-            batch_state["geography"] = resolved_geography
-            batch_state["geography_already_resolved"] = True
+    total = state.get("row_count") or DEFAULT_ROW_COUNT  # already raised by the Option Planner when more rows were needed
+    plan = state.get("option_plan") or {}
+    rows, batches, resolved_geography, error = await generate_rows(
+        state, total, assignments=plan.get("assignments"), seeds=plan.get("seeds"),
+    )
+    if error:
+        return {"generated_rows": [], "resolved_geography": None, "generation_error": error, "generation_batches": batches}
 
     logger.info("data_generator_agent_node: generated %d row(s)", len(rows))
     return {"generated_rows": rows, "resolved_geography": resolved_geography, "generation_error": None, "generation_batches": batches}
+
+
+async def regenerate_rows(state: dict, indexes: list[int]) -> list[dict]:
+    """Make the rows at `indexes` again (the Option Reviewer found them not following their assignment). Only those rows
+    are generated; the rows that were fine are shown to the model as already used, so identifiers stay unique."""
+    plan = state.get("option_plan") or {}
+    rows = state.get("generated_rows") or []
+    assignments = [(plan.get("assignments") or [{}] * len(rows))[i] for i in indexes]
+    seeds = [((plan.get("seeds") or [None] * len(rows))[i]) for i in indexes]
+    keep = [r for i, r in enumerate(rows) if i not in set(indexes)]
+    redo_state = dict(state)
+    redo_state["regenerating"] = True
+    new_rows, _, _, error = await generate_rows(redo_state, len(indexes), assignments=assignments, seeds=seeds, other_rows=keep)
+    if error:
+        logger.warning("regenerate_rows: could not redo %d row(s): %s", len(indexes), error)
+        return []
+    return new_rows

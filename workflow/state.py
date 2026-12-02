@@ -47,6 +47,19 @@ class GeneratorState(TypedDict, total=False):
     existing_version: int | None            # which version of the screen the rows are being added to
     existing_values:  dict                  # {field name: [every value already used]} for identifier and name fields
 
+    # Option planning (Agents/option_planner_agent.py): hierarchy fields that point at this same screen
+    # ({field: the field holding the value it shows}), and, for a fixed master set (the currency master), its records.
+    self_parent_fields: dict
+    seed_rows: list[dict]
+
+    # Option Planner output: per-row assignment of real options / parent values, and the (possibly raised) row count.
+    option_plan:    dict | None
+    review_round:   int
+    review_retry:   bool
+    flagged_rows:   list[int]
+    option_notes:   list[str]         # lines shown under the screen: rows raised, "Nature 6/6", anything not covered
+    option_coverage: list[dict]
+
     # --- Data generator agent outputs ---
     generated_rows:      list[dict]
     generation_batches:  list[int]    # rows returned by each LLM batch, e.g. [5, 5, 3]

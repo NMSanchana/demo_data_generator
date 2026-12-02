@@ -33,6 +33,9 @@ Your job:
    which one wins. The one with the lower priority number wins; say what is
    kept from the other.
 5. Never use real company or brand names.
+6. A dimension about currency (for example Language & Currency) sets the currency of amounts and text only. A dropdown
+   that lists currencies, or a field linked to the currency master, is filled from the real list of currencies and may
+   show every currency. Never say that such a dropdown must use only one currency.
 
 Respond with ONLY valid JSON, no prose, no markdown fences, in exactly this
 shape:
