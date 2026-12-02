@@ -28,6 +28,8 @@ from service.apm_session import parse_login, login_warnings
 from service import feature_resolver, relationship_planner, option_plan
 from service.postgres_client import init_pool, close_pool
 from service import profile_db, run_store, kms_catalog, job_store, stats_service, key_history, column_limits, unique_fields
+from service import apm_errors, field_types, learned_values
+from service.push_fixer import PushFixer
 from service.run_log import RunLog, plain_error
 from Agents import architecture_agent
 from Agents.apm_resolver_agent import resolve_apm_schema
@@ -938,7 +940,9 @@ async def _screen_rules(screen_id: str | None) -> tuple[dict[str, dict[str, obje
     return codes, limits, lookups
 
 
-MAX_FIX_RETRIES = 10  # APM reports ONE problem per attempt (one too-long column, one duplicate key), so a row with several needs several attempts
+# APM reports ONE problem per attempt (one too-long column, one duplicate key, one wrong type), so a row with several needs
+# several attempts. Everything learned is remembered, so only the first rows of a screen ever need more than one.
+MAX_FIX_RETRIES = int(os.getenv("SAVE_ROW_MAX_FIX_RETRIES", "25"))
 
 
 @app.post("/save-row", response_model=SaveRowResponse)
@@ -961,15 +965,22 @@ async def save_row(request: SaveRowRequest, raw_request: Request):
     option_codes, kms_limits, lookup_fields = await _screen_rules(request.screen_id)
     schema_name = resolution.get("schema_name")
     learned = await column_limits.load(schema_name)
+    learned_types = await field_types.load(schema_name)      # the REAL JSON type APM wants per field (learned from its errors)
+    learned_vals = await learned_values.load(schema_name)    # values the database needed for fields the row does not carry
+    fixer = PushFixer(schema_name, resolution["scalar_fields"], learned_types, learned_vals)
     overrides: dict[str, str] = {}        # {field: new value} for values that collided with a unique key already in APM
     originals: dict[str, str] = {}        # {field: the value as generated}, the base for every new variant
     fix_notes: list[str] = []
 
     async def attempt(res: dict):
-        m = await map_row_to_schema(request.row, res["scalar_fields"], request.screen, login, option_codes, learned, kms_limits)
+        m = await map_row_to_schema(
+            request.row, res["scalar_fields"], request.screen, login, option_codes, learned, kms_limits,
+            learned_types, learned_vals,
+        )
         for fname, new_value in overrides.items():
             if fname in m["body"]:
                 m["body"][fname] = new_value
+        fixer.apply(m["body"])  # candidate values under test for fields the row does not carry
         r = await execute_save(res["path_prefix"], res["endpoint_path"], login_header, m["body"])
         return m, r
 
@@ -993,20 +1004,26 @@ async def save_row(request: SaveRowRequest, raw_request: Request):
             resolution = fresh
             schema_name = resolution.get("schema_name")
             learned = await column_limits.load(schema_name)
+            learned_types = await field_types.load(schema_name)
+            learned_vals = await learned_values.load(schema_name)
+            fixer = PushFixer(schema_name, resolution["scalar_fields"], learned_types, learned_vals)
             mapping, result = await attempt(resolution)
 
-    # Two kinds of rejection are put right here, because APM says exactly what is wrong and the fix cannot hurt the data:
+    # Rejections put right here, because APM says exactly what is wrong and the fix cannot hurt the data:
     #  1. A value too long for its database column: APM names the column and keeps the part that fits, which tells us the
     #     column's width. Remember it (for every user, from now on), fit the row to it and send it again.
     #  2. A value that already exists under a UNIQUE key (UOMName 'Kilograms', not only codes): remember the value and the
     #     field, give the row a new value ('Kilograms 2') and send it again. The change is reported in adjusted_fields.
+    #  3. A value of the wrong kind (a number where APM's real DTO wants text): the real type is remembered, the value converted.
+    #  4. A field the row does not carry that the database needs (CHECK constraint, NOT NULL): harmless candidate values are
+    #     tried, one per attempt, and the accepted one is remembered (service/push_fixer.py). Always reported as unverified.
     # APM reports one problem per attempt, so this repeats until the row is accepted or the error is of another kind.
     attempts_for: dict[str, int] = {}
     taken_for: dict[str, set[str]] = {}
     for _ in range(MAX_FIX_RETRIES):
         if result["ok"]:
             break
-        errors = column_limits.general_errors(result.get("response"))
+        errors = apm_errors.collect_errors(result.get("response"))  # every shape APM uses, "Field: reason" for field errors
         changed = False
 
         for t in column_limits.parse_truncations(errors):
@@ -1038,6 +1055,9 @@ async def save_row(request: SaveRowRequest, raw_request: Request):
                         overrides[field] = new_value
                         changed = True
 
+        if await fixer.react(mapping, result):
+            changed = True
+
         if not changed:
             break
         mapping, result = await attempt(resolution)
@@ -1045,6 +1065,19 @@ async def save_row(request: SaveRowRequest, raw_request: Request):
     for fname, new_value in overrides.items():
         if fname in mapping["body"] and result["ok"]:
             fix_notes.append(f"{fname}: '{originals.get(fname)}' -> '{new_value}' (the original already exists in APM under a unique key)")
+
+    if result["ok"]:
+        await fixer.on_success()  # what was under test is now known to satisfy the database: remember it for everyone
+    already = " ".join(mapping.get("adjusted_fields", []))
+    for note in fixer.notes():
+        if note.split(":", 1)[0] + ":" not in already:
+            fix_notes.append(note)  # each says "unverified" in its own words; Batch 2 gives them a list of their own
+    if not result["ok"]:
+        # Say plainly what the system could not fix, so the push log never shows only "One or more errors occurred!".
+        why = fixer.explain()
+        if why:
+            result["error"] = f"{result.get('error') or 'Not saved'} — {why}"
+            result["detail"] = f"{result['detail']} — {why}" if result.get("detail") else why
 
     logger.info(
         "save-row: screen=%r db=%r user=%r -> %s ok=%s",

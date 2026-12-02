@@ -197,6 +197,36 @@ CREATE TABLE IF NOT EXISTS ddpa_unique_fields (
     PRIMARY KEY (schema_norm, field_norm)
 );
 
+-- ── Learned real JSON types ─────────────────────────────────────────────────
+-- Swagger says a field is a number; APM's real DTO sometimes wants text (or the reverse). APM's own error says so
+-- ("Cannot get the value of a token type 'Number' as a string"); the real type is kept here (see
+-- service/field_types.py) and applied before the next push, for every user.
+CREATE TABLE IF NOT EXISTS ddpa_field_types (
+    schema_norm   TEXT NOT NULL,
+    field_norm    TEXT NOT NULL,
+    schema_name   TEXT,
+    field_name    TEXT,
+    json_type     TEXT NOT NULL,
+    learned_from  TEXT NOT NULL DEFAULT 'apm_error',
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (schema_norm, field_norm)
+);
+
+-- ── Learned values for fields the generated row does not carry ──────────────
+-- When the database needs a value the row has none for (a CHECK constraint on SourceType, a NOT NULL column), the
+-- value APM accepted after probing is kept here (see service/learned_values.py). Always reported as unverified.
+CREATE TABLE IF NOT EXISTS ddpa_learned_values (
+    schema_norm   TEXT NOT NULL,
+    field_norm    TEXT NOT NULL,
+    schema_name   TEXT,
+    field_name    TEXT,
+    value         JSONB,
+    reason        TEXT,
+    learned_from  TEXT NOT NULL DEFAULT 'probe',
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (schema_norm, field_norm)
+);
+
 -- One note so the history does not look empty; changes made before this existed were not recorded and are not invented.
 INSERT INTO ddpa_audit_log (entity_type, entity_id, entity_name, action, summary)
 SELECT 'system', 'history', 'Change history', 'created',

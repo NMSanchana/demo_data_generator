@@ -3,7 +3,8 @@ import logging
 import re
 from difflib import SequenceMatcher
 
-from service import column_limits
+from service import column_limits, field_types
+from service import learned_values as lv
 from tools import apm_resolver_fuzzy as fuzzy
 
 logger = logging.getLogger(__name__)
@@ -163,12 +164,65 @@ def _validate_constraints(field_name: str, value, field_schema: dict) -> None:
         )
 
 
+_CAMEL = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
+
+
+def _entity_prefixes(scalar_fields: dict) -> set[str]:
+    """The screen prefixes APM puts in front of its field names (UOMName, UOMCreatedById -> 'uom'), normalised.
+
+    APM schemas are prefixed per screen, so the audit field of the UOM screen is UOMCreatedById, not CreatedById. The
+    prefixes are read from the first field (the record's own key, UOMId -> UOM) and kept only when a good share of the
+    other fields start with them. The empty prefix (unprefixed names) always counts."""
+    names = list(scalar_fields)
+    prefixes = {""}
+    if not names:
+        return prefixes
+    tokens = _CAMEL.findall(names[0])
+    for k in range(1, len(tokens)):  # never the whole name
+        prefix = column_limits.norm("".join(tokens[:k]))
+        if not prefix:
+            continue
+        share = sum(1 for n in names if column_limits.norm(n).startswith(prefix)) / len(names)
+        if share >= 0.4:
+            prefixes.add(prefix)
+    return prefixes
+
+
+def _targets(scalar_fields: dict, wanted: dict) -> dict:
+    """{schema field: value} for the system fields in `wanted` ({CreatedById: 7, ...}), matching both the plain name
+    (CreatedById) and the screen-prefixed one (UOMCreatedById, LeaveSourceType)."""
+    prefixes = _entity_prefixes(scalar_fields)
+    out: dict = {}
+    for field in scalar_fields:
+        nf = column_limits.norm(field)
+        for sys_name, value in wanted.items():
+            ns = column_limits.norm(sys_name)
+            if nf.endswith(ns) and nf[: len(nf) - len(ns)] in prefixes:
+                out[field] = value
+                break
+    return out
+
+
+def _fit_type(value, meta: dict):
+    """A system value in the type the swagger gives its field (a numeric text for an integer field, text for a text one)."""
+    ftype = (meta or {}).get("type")
+    try:
+        if ftype == "integer" and isinstance(value, str) and value.strip().lstrip("-").isdigit():
+            return int(value)
+        if ftype == "string" and isinstance(value, (int, float)) and not isinstance(value, bool):
+            return str(value)
+    except (ValueError, TypeError):
+        pass
+    return value
+
+
 def _fill_system_fields(body: dict, scalar_fields: dict, login: dict | None) -> list[str]:
     """
     Fills identity/audit/bookkeeping fields from the Login (see service.apm_session).
     Returns the names of the fields it filled so the response can say so.
 
-      - identity/audit fields (CreatedById, TenantId, ...) always come from the login;
+      - identity/audit fields (CreatedById, TenantId, SourceType ...) always come from the login, whether the schema
+        names them plainly (CreatedById) or with the screen prefix (UOMCreatedById, LeaveSourceType);
       - Version/Status/SortOrder get 0 only if the row had nothing;
       - the record's own primary key (first integer field named *Id) is 0 = "new record".
     """
@@ -179,20 +233,19 @@ def _fill_system_fields(body: dict, scalar_fields: dict, login: dict | None) -> 
     always, default_if_missing = system_values(login)
     filled: list[str] = []
 
-    for name, value in always.items():
-        if name in scalar_fields:
-            body[name] = value
-            filled.append(name)
+    for name, value in _targets(scalar_fields, always).items():
+        body[name] = _fit_type(value, scalar_fields.get(name))
+        filled.append(name)
 
-    for name, value in default_if_missing.items():
-        if name in scalar_fields and _is_empty(body.get(name)):
-            body[name] = value
+    for name, value in _targets(scalar_fields, default_if_missing).items():
+        if _is_empty(body.get(name)):
+            body[name] = _fit_type(value, scalar_fields.get(name))
             filled.append(name)
 
     # New record: the primary key is the first property and is an integer ending in "Id".
     for name, meta in scalar_fields.items():
         if (meta or {}).get("type") == "integer" and name.endswith("Id"):
-            if name not in body and name not in always:
+            if name not in body and name not in filled:
                 body[name] = 0
                 filled.append(name)
         break
@@ -208,6 +261,8 @@ async def map_row_to_schema(
     option_codes: dict | None = None,
     learned_limits: dict | None = None,
     kms_limits: dict | None = None,
+    learned_types: dict | None = None,
+    learned_values: dict | None = None,
 ) -> dict:
     """
     Maps a generated/edited frontend row onto the real APM save schema.
@@ -219,8 +274,16 @@ async def map_row_to_schema(
         "unmatched_apm_fields": list[str],    # APM fields with no row match at all
         "unmatched_frontend_fields": list[str], # row keys never matched to an APM field
         "filled_from_login": list[str],
-        "adjusted_fields": list[str],          # values shortened to fit a known size limit (said out loud, never silent)
+        "adjusted_fields": list[str],          # every value changed or added on the way out (said out loud, never silent)
+        "unverified_fields": list[str],        # the part of adjusted_fields that satisfies a database rule but whose business
+                                               #   meaning is NOT confirmed (values learned by probing)
+        "from_row_fields": list[str],          # APM fields whose value came from the generated row
       }
+
+    Learned knowledge (all keyed by normalised field name, see service/field_types.py and service/learned_values.py):
+      learned_types  -- the REAL JSON type APM wants for a field (swagger said number, APM wants text): applied last.
+      learned_values -- a value APM accepted for a field the row does not carry (a CHECK-constrained SourceType): sent for
+                        fields the row did not supply, and reported as unverified.
 
     Size limits: before sending, every text value is fitted to the SMALLEST limit known for its field -- swagger
     maxLength, the KMS/PIE maxLength of the matching row field (kms_limits) and widths learned from earlier APM errors
@@ -241,6 +304,9 @@ async def map_row_to_schema(
     missing_required_fields: list[str] = []
     unmatched_apm_fields: list[str] = []
     adjusted_fields: list[str] = []
+    unverified_fields: list[str] = []
+    learned_types = learned_types or {}
+    learned_values = learned_values or {}
     learned_limits = learned_limits or {}
     kms_limits = kms_limits or {}
 
@@ -324,6 +390,39 @@ async def map_row_to_schema(
         unmatched_apm_fields = [f for f in unmatched_apm_fields if f not in done]
         missing_required_fields = [f for f in missing_required_fields if f not in done]
 
+    from_row_fields = sorted(set(field_matches))
+
+    # Values the database needed that the row does not carry, learned earlier by trying (CHECK / NOT NULL). Never over a
+    # business value from the row; always reported as unverified.
+    applied: set[str] = set()
+    for field_name in scalar_fields:
+        key = column_limits.norm(field_name)
+        if key not in learned_values:
+            continue
+        if field_name in field_matches and not lv.is_system_like(field_name):
+            continue
+        body[field_name] = learned_values[key]
+        applied.add(field_name)
+        note = (
+            f"{field_name}: sent {learned_values[key]!r} (unverified: the database needs a value here and APM accepted "
+            f"this one earlier; its business meaning is not confirmed)"
+        )
+        adjusted_fields.append(note)
+        unverified_fields.append(note)
+    if applied:
+        unmatched_apm_fields = [f for f in unmatched_apm_fields if f not in applied]
+        missing_required_fields = [f for f in missing_required_fields if f not in applied]
+
+    # Last of all: put every value into the type APM REALLY wants (learned from its own errors).
+    for field_name, value in list(body.items()):
+        wants = learned_types.get(column_limits.norm(field_name))
+        if not wants or value is None or field_types.same_kind(value, wants):
+            continue
+        converted = field_types.coerce(value, wants)
+        if type(converted) is not type(value) or converted != value:
+            body[field_name] = converted
+            adjusted_fields.append(f"{field_name}: {value!r} -> {converted!r} (APM wants {wants} here)")
+
     if missing_required_fields:
         logger.warning(
             "row_mapper: screen %r save is missing required APM fields: %s",
@@ -347,4 +446,6 @@ async def map_row_to_schema(
         "unmatched_frontend_fields": unmatched_frontend_fields,
         "filled_from_login": filled_from_login,
         "adjusted_fields": adjusted_fields,
+        "unverified_fields": unverified_fields,
+        "from_row_fields": from_row_fields,
     }
