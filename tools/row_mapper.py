@@ -3,6 +3,7 @@ import logging
 import re
 from difflib import SequenceMatcher
 
+from service import column_limits
 from tools import apm_resolver_fuzzy as fuzzy
 
 logger = logging.getLogger(__name__)
@@ -199,7 +200,15 @@ def _fill_system_fields(body: dict, scalar_fields: dict, login: dict | None) -> 
     return filled
 
 
-async def map_row_to_schema(row: dict, scalar_fields: dict, screen_name: str, login: dict | None = None, option_codes: dict | None = None) -> dict:
+async def map_row_to_schema(
+    row: dict,
+    scalar_fields: dict,
+    screen_name: str,
+    login: dict | None = None,
+    option_codes: dict | None = None,
+    learned_limits: dict | None = None,
+    kms_limits: dict | None = None,
+) -> dict:
     """
     Maps a generated/edited frontend row onto the real APM save schema.
 
@@ -209,7 +218,13 @@ async def map_row_to_schema(row: dict, scalar_fields: dict, screen_name: str, lo
         "missing_required_fields": list[str],# APM-required fields left empty/absent
         "unmatched_apm_fields": list[str],    # APM fields with no row match at all
         "unmatched_frontend_fields": list[str], # row keys never matched to an APM field
+        "filled_from_login": list[str],
+        "adjusted_fields": list[str],          # values shortened to fit a known size limit (said out loud, never silent)
       }
+
+    Size limits: before sending, every text value is fitted to the SMALLEST limit known for its field -- swagger
+    maxLength, the KMS/PIE maxLength of the matching row field (kms_limits) and widths learned from earlier APM errors
+    (learned_limits, keyed by normalised field name). See service/column_limits.py.
 
     Matching happens in two passes so exact matches always win regardless
     of field order:
@@ -225,6 +240,9 @@ async def map_row_to_schema(row: dict, scalar_fields: dict, screen_name: str, lo
     body: dict = {}
     missing_required_fields: list[str] = []
     unmatched_apm_fields: list[str] = []
+    adjusted_fields: list[str] = []
+    learned_limits = learned_limits or {}
+    kms_limits = kms_limits or {}
 
     # "needs_review" is a frontend-only bookkeeping key, never a real APM
     # field -- exclude it up front so it never counts as an unmatched
@@ -273,6 +291,23 @@ async def map_row_to_schema(row: dict, scalar_fields: dict, screen_name: str, lo
             continue
 
         value = _coerce_value(field_name, row[matched_key], field_schema, (option_codes or {}).get(matched_key))
+
+        # Fit to the smallest known size limit BEFORE sending, so a too-long value never reaches APM.
+        known = [
+            x for x in (
+                field_schema.get("maxLength"),
+                kms_limits.get(matched_key),
+                learned_limits.get(column_limits.norm(field_name)),
+            )
+            if isinstance(x, int) and not isinstance(x, bool) and x > 0
+        ]
+        if known and isinstance(value, str):
+            limit = min(known)
+            fitted = column_limits.fit_value(field_name, value, limit)
+            if fitted != value:
+                adjusted_fields.append(f"{field_name}: '{value}' -> '{fitted}' (allowed {limit} characters)")
+                value = fitted
+
         _validate_constraints(field_name, value, field_schema)
 
         if field_schema.get("is_required") and _is_empty(value):
@@ -311,4 +346,5 @@ async def map_row_to_schema(row: dict, scalar_fields: dict, screen_name: str, lo
         "unmatched_apm_fields": unmatched_apm_fields,
         "unmatched_frontend_fields": unmatched_frontend_fields,
         "filled_from_login": filled_from_login,
+        "adjusted_fields": adjusted_fields,
     }

@@ -27,7 +27,7 @@ from service.apm_client import execute_save
 from service.apm_session import parse_login, login_warnings
 from service import feature_resolver, relationship_planner, option_plan
 from service.postgres_client import init_pool, close_pool
-from service import profile_db, run_store, kms_catalog, job_store, stats_service, key_history
+from service import profile_db, run_store, kms_catalog, job_store, stats_service, key_history, column_limits
 from service.run_log import RunLog, plain_error
 from Agents import architecture_agent
 from Agents.apm_resolver_agent import resolve_apm_schema
@@ -686,6 +686,19 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
                 msg = f"{replaced} value(s) that did not come from a parent screen were replaced with parent values."
                 notes.append(msg)
                 log.warning(msg, sname)
+        # Fit every text value to the smallest size limit known for its field (KMS, swagger, and widths learned from APM's
+        # own errors), so a value that is too long for its database column is never generated in the first place.
+        row_limits = column_limits.build_limits(
+            ctx["fields"],
+            apm_resolution.get("scalar_fields") if apm_ready else None,
+            await column_limits.load(apm_resolution.get("schema_name")) if apm_ready else {},
+        )
+        if row_limits and rows:
+            fitted_notes = column_limits.fit_rows(rows, row_limits, column_limits.code_field_names(ctx["fields"]))
+            for n in fitted_notes[:5]:
+                log.warning(n, sname)
+            if len(fitted_notes) > 5:
+                log.warning(f"{len(fitted_notes) - 5} more value(s) were shortened to fit their size limits.", sname)
         batches = final_state.get("generation_batches") or []
         took = round(time.monotonic() - screen_started, 1)
         option_notes = list(final_state.get("option_notes") or [])
@@ -887,21 +900,31 @@ async def plan_generation(request: PlanRequest):
 # APM save — explicit, per-row, opt-in
 # ---------------------------------------------------------------------
 
-async def _option_codes(screen_id: str | None) -> dict[str, dict[str, object]]:
-    """{field name: {option label (lower case): the option's real code}} from PIE, so a pushed option is the exact code of
-    the label shown in the row (2 = Direct Income) and is never guessed by text similarity. Empty when PIE has nothing."""
+async def _screen_rules(screen_id: str | None) -> tuple[dict[str, dict[str, object]], dict[str, int]]:
+    """From PIE, in one lookup:
+      - {field name: {option label (lower case): the option's real code}}, so a pushed option is the exact code of the
+        label shown in the row (2 = Direct Income) and is never guessed by text similarity;
+      - {field name: max characters}, the field's size limit, so a value is never sent longer than its column allows.
+    Both are empty when PIE has nothing."""
     if not screen_id:
-        return {}
+        return {}, {}
     try:
         info = await kms_catalog.get_screen_fields(screen_id)
     except Exception:  # noqa: BLE001
-        logger.exception("save-row: could not read the option codes of %s -- options are matched by label", screen_id)
-        return {}
-    out: dict[str, dict[str, object]] = {}
+        logger.exception("save-row: could not read the field rules of %s -- options are matched by label, sizes by APM's own limits", screen_id)
+        return {}, {}
+    codes: dict[str, dict[str, object]] = {}
+    limits: dict[str, int] = {}
     for f in info.get("fields") or []:
         if f.get("options"):
-            out[f["name"]] = {str(o["label"]).strip().casefold(): o["value"] for o in f["options"]}
-    return out
+            codes[f["name"]] = {str(o["label"]).strip().casefold(): o["value"] for o in f["options"]}
+        ml = f.get("maxLength")
+        if isinstance(ml, int) and not isinstance(ml, bool) and ml > 0:
+            limits[f["name"]] = ml
+    return codes, limits
+
+
+MAX_LIMIT_RETRIES = 6  # APM reports ONE too-long column per attempt, so a row with several needs several attempts
 
 
 @app.post("/save-row", response_model=SaveRowResponse)
@@ -921,17 +944,44 @@ async def save_row(request: SaveRowRequest, raw_request: Request):
     if not resolution.get("ok"):
         return SaveRowResponse(ok=False, error=resolution.get("error"), login_warnings=login_warnings(login))
 
-    option_codes = await _option_codes(request.screen_id)
-    mapping = await map_row_to_schema(request.row, resolution["scalar_fields"], request.screen, login, option_codes)
-    result = await execute_save(resolution["path_prefix"], resolution["endpoint_path"], login_header, mapping["body"])
+    option_codes, kms_limits = await _screen_rules(request.screen_id)
+    schema_name = resolution.get("schema_name")
+    learned = await column_limits.load(schema_name)
+
+    async def attempt(res: dict):
+        m = await map_row_to_schema(request.row, res["scalar_fields"], request.screen, login, option_codes, learned, kms_limits)
+        r = await execute_save(res["path_prefix"], res["endpoint_path"], login_header, m["body"])
+        return m, r
+
+    mapping, result = await attempt(resolution)
 
     # The remembered location can go stale (endpoint moved). A 404 means "not there": forget it, search again, retry once.
     if not result["ok"] and result.get("status_code") == 404:
         fresh = await resolve_apm_schema(request.module, request.screen, force_refresh=True, field_hints=row_fields)
         if fresh.get("ok") and fresh["endpoint_path"] != resolution["endpoint_path"]:
             resolution = fresh
-            mapping = await map_row_to_schema(request.row, resolution["scalar_fields"], request.screen, login, option_codes)
-            result = await execute_save(resolution["path_prefix"], resolution["endpoint_path"], login_header, mapping["body"])
+            schema_name = resolution.get("schema_name")
+            learned = await column_limits.load(schema_name)
+            mapping, result = await attempt(resolution)
+
+    # A value too long for its database column: APM names the column and keeps the part that fits, which tells us the
+    # column's width. Remember it (for every user, from now on), fit the row to it and send it again. APM reports one
+    # column per attempt, so this repeats until the row is accepted or the error is of another kind.
+    for _ in range(MAX_LIMIT_RETRIES):
+        if result["ok"]:
+            break
+        truncations = column_limits.parse_truncations(column_limits.general_errors(result.get("response")))
+        learned_now = False
+        for t in truncations:
+            field = column_limits.locate_field(mapping["body"], t["column"], t["value"])
+            width = len(t["value"])
+            if field and width > 0 and learned.get(column_limits.norm(field), width + 1) > width:
+                await column_limits.learn(schema_name, field, width)
+                learned[column_limits.norm(field)] = width
+                learned_now = True
+        if not learned_now:
+            break
+        mapping, result = await attempt(resolution)
 
     logger.info(
         "save-row: screen=%r db=%r user=%r -> %s ok=%s",
@@ -940,7 +990,11 @@ async def save_row(request: SaveRowRequest, raw_request: Request):
 
     # remember what APM now holds: accepted rows, and values APM itself says already exist
     if result["ok"]:
-        await key_history.record_pushed(request.profile_id, request.screen_id, request.screen, request.row)
+        pushed_row = dict(request.row)
+        for k, v in mapping["body"].items():
+            if k in pushed_row and isinstance(v, str) and isinstance(pushed_row[k], str) and pushed_row[k] != v:
+                pushed_row[k] = v  # a value shortened to fit its column: that is the key APM holds now
+        await key_history.record_pushed(request.profile_id, request.screen_id, request.screen, pushed_row)
     else:
         await key_history.record_duplicate_from_error(
             request.profile_id, request.screen_id, request.screen, request.row,
@@ -955,5 +1009,6 @@ async def save_row(request: SaveRowRequest, raw_request: Request):
         unmatched_apm_fields=mapping["unmatched_apm_fields"],
         unmatched_frontend_fields=mapping["unmatched_frontend_fields"],
         filled_from_login=mapping.get("filled_from_login", []),
+        adjusted_fields=mapping.get("adjusted_fields", []),
         login_warnings=login_warnings(login),
     )

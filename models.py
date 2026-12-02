@@ -287,6 +287,11 @@ class SaveRowResponse(BaseModel):
                      "APM schema field (exactly or fuzzily), so they were dropped "
                      "from the save body.",
     )
+    adjusted_fields: list[str] = Field(
+        default_factory=list,
+        description="Values that were shortened to fit a known size limit before the row was sent to APM "
+                     "(e.g. \"UOMGstUOMCode: 'GST-2' -> 'GS2' (allowed 3 characters)\"). Nothing is changed silently.",
+    )
 
 # ---------------------------------------------------------------------
 # /plan -- what Generate will do about related screens, before anything is generated

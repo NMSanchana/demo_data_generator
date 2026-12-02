@@ -168,6 +168,21 @@ CREATE TABLE IF NOT EXISTS ddpa_apm_screen_map (
     PRIMARY KEY (kms_module_norm, screen_norm)
 );
 
+-- ── Learned field size limits ───────────────────────────────────────────────
+-- APM's swagger often leaves out how long a text field may be while the real database column is small. When APM rejects
+-- a value as "truncated", the width of the column is read from its answer and kept here (see service/column_limits.py),
+-- so that field is fitted correctly for every user from then on. The smallest width ever seen is kept.
+CREATE TABLE IF NOT EXISTS ddpa_column_limits (
+    schema_norm   TEXT NOT NULL,
+    field_norm    TEXT NOT NULL,
+    schema_name   TEXT,
+    field_name    TEXT,
+    max_length    INT  NOT NULL,
+    learned_from  TEXT NOT NULL DEFAULT 'apm_error',
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (schema_norm, field_norm)
+);
+
 -- One note so the history does not look empty; changes made before this existed were not recorded and are not invented.
 INSERT INTO ddpa_audit_log (entity_type, entity_id, entity_name, action, summary)
 SELECT 'system', 'history', 'Change history', 'created',
