@@ -252,6 +252,8 @@ class SaveRowRequest(BaseModel):
     row:    dict[str, Any] = Field(..., description="A single generated/edited preview row")
     profile_id: str | None = Field(None, description="The profile the row belongs to (used to remember pushed unique keys)")
     screen_id:  str | None = Field(None, description="The screen's KMS id (used to remember pushed unique keys)")
+    row_id:     int | None = Field(None, description="Id of the stored row (dd_rows.id) when pushed from the profile data page; "
+                                                     "the push result is saved on that row. Without it the stored row is found by its values.")
 
 
 class SaveRowResponse(BaseModel):

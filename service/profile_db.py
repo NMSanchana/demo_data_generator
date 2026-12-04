@@ -4,7 +4,7 @@ One Postgres database per demo profile.
   - The platform DB (PG_DB, e.g. "demo-data") stays the control plane: ddpa_profiles records, for each
     profile, its db_name / db_status / db_error / current_version.
   - Each profile gets its OWN database on the same server with the same credentials, named
-    ddp_<profile-slug>_<hash>. It is created automatically when the profile is first saved and dropped
+    ddp_<profile-name> (e.g. "Acme Retail" -> ddp_acme_retail; no numbers or hashes are added). It is created automatically when the profile is first saved and dropped
     when the profile is deleted.
   - Inside a profile database there are 5 fixed tables (see PROFILE_DB_DDL). Generated rows are stored
     as JSONB, so a new screen or a changed field list never needs a table change.
@@ -19,7 +19,6 @@ is applied to older databases automatically, the first time they are opened (see
 """
 
 import asyncio
-import hashlib
 import logging
 import re
 from collections import OrderedDict
@@ -142,6 +141,14 @@ CREATE INDEX IF NOT EXISTS ix_dd_rows_data ON dd_rows USING GIN (data);
 ALTER TABLE dd_rows ADD COLUMN IF NOT EXISTS screen_version_id BIGINT REFERENCES dd_screen_versions(id) ON DELETE CASCADE;
 CREATE INDEX IF NOT EXISTS ix_dd_rows_version ON dd_rows (screen_version_id, row_index);
 
+-- Push to APM, remembered per row (so it is still there whenever the data is opened again).
+-- push_status: NULL = never pushed | 'saved' = APM accepted it | 'failed' = the last try was rejected (push_message says why).
+ALTER TABLE dd_rows ADD COLUMN IF NOT EXISTS push_status  TEXT;
+ALTER TABLE dd_rows ADD COLUMN IF NOT EXISTS push_message TEXT;
+ALTER TABLE dd_rows ADD COLUMN IF NOT EXISTS pushed_at    TIMESTAMPTZ;
+ALTER TABLE dd_rows ADD COLUMN IF NOT EXISTS push_target  TEXT;      -- the APM database the row went to
+CREATE INDEX IF NOT EXISTS ix_dd_rows_push ON dd_rows (screen_version_id, push_status);
+
 INSERT INTO dd_schema_version (version) VALUES (1) ON CONFLICT DO NOTHING;
 """
 
@@ -154,12 +161,45 @@ def screen_key(screen_id: str | None, screen_name: str | None) -> str:
 
 # ── naming ────────────────────────────────────────────────────────────────────
 
+def slugify_name(text: str | None, limit: int = 40) -> str:
+    """Lower case letters and digits only, everything else becomes one underscore: 'Acme Retail!' -> 'acme_retail'."""
+    return re.sub(r"[^a-z0-9]+", "_", (text or "").lower()).strip("_")[:limit].strip("_") or "profile"
+
+
 def db_name_for(profile_id: str) -> str:
-    """Deterministic from the profile ID (not its name, so renaming never breaks it).
-    <= 4 + 40 + 1 + 8 = 53 chars, inside Postgres's 63-char identifier limit."""
-    slug = re.sub(r"[^a-z0-9]+", "_", profile_id.lower()).strip("_")[:40] or "profile"
-    digest = hashlib.sha1(profile_id.encode("utf-8")).hexdigest()[:8]
-    return f"{NAME_PREFIX}{slug}_{digest}"
+    """Last-resort name, only used when a profile has no db_name stored yet: ddp_<profile-id-slug>, no hash.
+    The real name is chosen from the profile NAME when the database is first created (see _claim_db_name)."""
+    return f"{NAME_PREFIX}{slugify_name(profile_id)}"
+
+
+# Serialises the choice of a database name, so two profiles created at the same moment cannot pick the same one.
+_NAME_LOCK_KEY = 7_411_003
+
+
+async def _claim_db_name(profile_id: str) -> str:
+    """The database name of this profile. Kept as it is when one is already stored (so existing databases, and
+    renamed profiles, keep working). Otherwise ddp_<profile name>; only if that name is already taken by another
+    profile or an existing database is _2, _3 ... added, so two profiles never share one database.
+    The chosen name is stored on the profile before anything is created."""
+    pool = get_pool()
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", _NAME_LOCK_KEY)
+            row = await conn.fetchrow("SELECT name, db_name FROM ddpa_profiles WHERE id = $1", profile_id)
+            if row is None:
+                raise LookupError(f"Profile {profile_id!r} not found")
+            if row["db_name"]:
+                return row["db_name"]
+            base = f"{NAME_PREFIX}{slugify_name(row['name'])}"
+            taken = {r["db_name"] for r in await conn.fetch(
+                "SELECT db_name FROM ddpa_profiles WHERE db_name IS NOT NULL AND id <> $1", profile_id)}
+            taken |= {r["datname"] for r in await conn.fetch("SELECT datname FROM pg_database WHERE datname LIKE 'ddp\\_%'")}
+            candidate, n = base, 1
+            while candidate in taken:
+                n += 1
+                candidate = f"{base}_{n}"
+            await conn.execute("UPDATE ddpa_profiles SET db_name = $2 WHERE id = $1", profile_id, candidate)
+            return candidate
 
 
 def _checked(name: str) -> str:
@@ -348,23 +388,41 @@ async def create_database(name: str) -> bool:
 
 
 async def drop_database(name: str) -> bool:
-    """Drop the profile database. Returns True if it is gone afterwards."""
+    """Drop the profile database and check that it is really gone. Returns True when it no longer exists
+    (also when it never existed). RAISES if it is still there afterwards, so the caller can tell the user instead
+    of leaving a database nobody knows about."""
+    _checked(name)
     async with _lock_for(name):
         await close_profile_pool(name)
         _migrated.discard(name)
         conn = await _admin_connection()
         try:
-            try:
-                await conn.execute(f"DROP DATABASE IF EXISTS {_quote(name)} WITH (FORCE)")  # Postgres 13+
-            except asyncpg.PostgresSyntaxError:
-                # older server: kick the other sessions out ourselves, then drop
-                await conn.execute(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
-                    _checked(name),
-                )
-                await conn.execute(f"DROP DATABASE IF EXISTS {_quote(name)}")
-            logger.info("profile_db: dropped database %s", name)
-            return True
+            last_error: Exception | None = None
+            for attempt in range(1, 4):
+                # kick every other session out first (works on every Postgres version; other workers may hold pools)
+                try:
+                    await conn.execute(
+                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
+                        name,
+                    )
+                except Exception as e:  # noqa: BLE001 -- not allowed to terminate: DROP below may still work
+                    logger.warning("profile_db: could not terminate sessions of %s: %s", name, e)
+                try:
+                    try:
+                        await conn.execute(f"DROP DATABASE IF EXISTS {_quote(name)} WITH (FORCE)")  # Postgres 13+
+                    except asyncpg.PostgresSyntaxError:
+                        await conn.execute(f"DROP DATABASE IF EXISTS {_quote(name)}")
+                except Exception as e:  # noqa: BLE001 -- retried, then reported below
+                    last_error = e
+                    logger.warning("profile_db: drop of %s failed (attempt %d): %s", name, attempt, e)
+                    await asyncio.sleep(0.5 * attempt)
+                    continue
+                if not await conn.fetchval("SELECT 1 FROM pg_database WHERE datname = $1", name):
+                    logger.info("profile_db: dropped database %s", name)
+                    return True
+                await asyncio.sleep(0.5 * attempt)
+            reason = f"{type(last_error).__name__}: {last_error}" if last_error else "it still exists after the drop"
+            raise RuntimeError(f"Could not drop database {name}: {reason}")
         finally:
             await conn.close()
 
@@ -413,7 +471,10 @@ async def get_profile_pool(name: str) -> asyncpg.Pool:
 async def close_profile_pool(name: str) -> None:
     pool = _pools.pop(name, None)
     if pool is not None:
-        await pool.close()
+        try:
+            await asyncio.wait_for(pool.close(), timeout=10)
+        except Exception:  # noqa: BLE001 -- a stuck connection must not block a drop
+            pool.terminate()
 
 
 async def close_all_pools() -> None:
@@ -443,16 +504,20 @@ async def ensure_profile_db(profile_id: str) -> dict:
     """Make sure this profile's database exists and is migrated. Never raises: a failure is recorded on the
     profile (db_status='error' + db_error) so the UI can show it and offer Retry.
     Returns {"db_name", "db_status", "db_error"}."""
-    name = db_name_for(profile_id)
-    await _set_status(profile_id, "creating", None, name)
+    name: str | None = None
     try:
+        name = await _claim_db_name(profile_id)
+        await _set_status(profile_id, "creating", None, name)
         created = await create_database(name)
         await _set_status(profile_id, "ready", None, name, created)
         return {"db_name": name, "db_status": "ready", "db_error": None}
     except Exception as e:  # noqa: BLE001 -- report, don't crash the profile save
         logger.exception("profile_db: could not prepare database %s for profile %s", name, profile_id)
         msg = f"{type(e).__name__}: {e}"
-        await _set_status(profile_id, "error", msg[:500], name)
+        try:
+            await _set_status(profile_id, "error", msg[:500], name)
+        except Exception:  # noqa: BLE001
+            logger.exception("profile_db: could not record the error on profile %s", profile_id)
         return {"db_name": name, "db_status": "error", "db_error": msg[:500]}
 
 

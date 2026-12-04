@@ -532,7 +532,9 @@ async def list_screens(profile_id: str) -> list[dict]:
                    v.feature_name, v.version_no, v.row_count, v.status, v.apm_ready, v.created_at, v.updated_at,
                    v.created_run_id, cr.seq_no AS created_seq_no,
                    (SELECT COUNT(*) FROM dd_screen_versions x WHERE x.screen_key = v.screen_key) AS versions,
-                   (SELECT MAX(s.run_id) FROM dd_run_screens s WHERE s.screen_version_id = v.id AND s.action = 'appended') AS last_add_run_id
+                   (SELECT MAX(s.run_id) FROM dd_run_screens s WHERE s.screen_version_id = v.id AND s.action = 'appended') AS last_add_run_id,
+                   (SELECT COUNT(*) FROM dd_rows r WHERE r.screen_version_id = v.id AND r.push_status = 'saved')  AS pushed_rows,
+                   (SELECT COUNT(*) FROM dd_rows r WHERE r.screen_version_id = v.id AND r.push_status = 'failed') AS push_failed_rows
             FROM dd_screen_versions v LEFT JOIN dd_runs cr ON cr.id = v.created_run_id
             WHERE v.is_current
             ORDER BY v.module NULLS LAST, v.screen
@@ -576,6 +578,7 @@ async def get_rows(
     only_run_id: int | None = None,
     exclude_run_id: int | None = None,
     scope: str | None = None,
+    push: str | None = None,
 ) -> dict | None:
     """One page of the rows of a screen version, or None when the version does not exist.
 
@@ -584,7 +587,10 @@ async def get_rows(
     exclude_run_id  leaves those out
     scope           "new" = only the rows the version's latest "add rows" added; "existing" = all the others;
                     anything else (or None) = all rows. A version nobody added rows to has no "new" rows.
-    Every row carries is_new: True when it was added by the version's latest "add rows" event."""
+    push            "saved" = rows APM accepted; "failed" = the last push was rejected; "new" = never pushed;
+                    "unsaved" = not saved in APM (never pushed or failed); anything else = all rows
+    Every row carries is_new: True when it was added by the version's latest "add rows" event, and its push state
+    (push_status / push_message / pushed_at / push_target)."""
     pool = await _profile_pool(profile_id)
     if pool is None:
         return None
@@ -616,6 +622,14 @@ async def get_rows(
         elif scope == "existing" and v["new_run_id"] is not None:
             args.append(int(v["new_run_id"]))
             conds.append(f"run_id <> ${len(args)}")
+        if push == "saved":
+            conds.append("push_status = 'saved'")
+        elif push == "failed":
+            conds.append("push_status = 'failed'")
+        elif push == "new":
+            conds.append("push_status IS NULL")
+        elif push == "unsaved":
+            conds.append("push_status IS DISTINCT FROM 'saved'")
         if only_run_id is not None:
             args.append(int(only_run_id))
             conds.append(f"run_id = ${len(args)}")
@@ -626,9 +640,16 @@ async def get_rows(
 
         filtered = int(await conn.fetchval(f"SELECT COUNT(*) FROM dd_rows WHERE {where}", *args) or 0)
         rows = await conn.fetch(
-            f"SELECT id, row_index, run_id, edited, data FROM dd_rows WHERE {where} "
+            f"SELECT id, row_index, run_id, edited, data, push_status, push_message, pushed_at, push_target "
+            f"FROM dd_rows WHERE {where} "
             f"ORDER BY row_index LIMIT ${len(args) + 1} OFFSET ${len(args) + 2}",
             *args, limit, offset,
+        )
+        # push totals of the WHOLE version (not just this page or search)
+        pt = await conn.fetchrow(
+            "SELECT COUNT(*) FILTER (WHERE push_status = 'saved') AS saved, "
+            "COUNT(*) FILTER (WHERE push_status = 'failed') AS failed FROM dd_rows WHERE screen_version_id = $1",
+            screen_version_id,
         )
 
     new_run_id = v["new_run_id"]
@@ -637,15 +658,68 @@ async def get_rows(
         "version_no": v["version_no"], "is_current": v["is_current"], "fields": _as_json(v["fields"]) or [],
         "total": int(v["row_count"] or 0), "filtered_total": filtered, "offset": offset, "limit": limit,
         "created_run_id": v["created_run_id"], "new_run_id": new_run_id,
+        "pushed_total": int(pt["saved"] or 0), "push_failed_total": int(pt["failed"] or 0),
         "rows": [
             {
                 "id": r["id"], "row_index": r["row_index"], "run_id": r["run_id"], "edited": r["edited"],
                 "is_new": new_run_id is not None and r["run_id"] == new_run_id,
+                "push_status": r["push_status"], "push_message": r["push_message"],
+                "pushed_at": r["pushed_at"], "push_target": r["push_target"],
                 "data": _as_json(r["data"]),
             }
             for r in rows
         ],
     }
+
+
+async def record_push(
+    profile_id: str, *, ok: bool, message: str | None, target: str | None,
+    row_id: int | None = None, screen_id: str | None = None, screen: str | None = None, row: dict | None = None,
+) -> int | None:
+    """Remember on the STORED row that it was pushed to APM (or that the push failed), so the state is still there
+    whenever the profile's data is opened again. Never raises. Returns the id of the row it marked, or None.
+
+    The row is found by row_id (the profile data page sends it). Without one (a push from the Generator) it is found by
+    its values in this screen: a row that is not saved yet is preferred, then the current version, then the newest.
+    A failed push never overwrites a row that is already saved."""
+    try:
+        pool = await _profile_pool(profile_id)
+        if pool is None:
+            return None
+        async with pool.acquire() as conn:
+            if row_id is None:
+                if row is None or not (screen_id or screen):
+                    return None
+                keys = [screen_key(screen_id, screen)]
+                if screen and str(screen).strip().upper() not in keys:
+                    keys.append(str(screen).strip().upper())
+                row_id = await conn.fetchval(
+                    """
+                    SELECT r.id FROM dd_rows r JOIN dd_screen_versions v ON v.id = r.screen_version_id
+                    WHERE v.screen_key = ANY($1::text[]) AND r.data = $2::jsonb
+                    ORDER BY (r.push_status IS DISTINCT FROM 'saved') DESC, v.is_current DESC, r.id DESC
+                    LIMIT 1
+                    """,
+                    keys, row,
+                )
+                if row_id is None:
+                    return None
+            if ok:
+                done = await conn.fetchval(
+                    "UPDATE dd_rows SET push_status = 'saved', push_message = NULL, pushed_at = NOW(), push_target = $2 "
+                    "WHERE id = $1 RETURNING id",
+                    row_id, target,
+                )
+            else:
+                done = await conn.fetchval(
+                    "UPDATE dd_rows SET push_status = 'failed', push_message = $2, pushed_at = NOW(), push_target = $3 "
+                    "WHERE id = $1 AND push_status IS DISTINCT FROM 'saved' RETURNING id",
+                    row_id, (message or "Not saved")[:1000], target,
+                )
+            return done
+    except Exception:  # noqa: BLE001 -- the push itself already happened; losing the note must not break it
+        logger.exception("run_store: could not record the push result for profile %s", profile_id)
+        return None
 
 
 async def set_current_version(profile_id: str, screen: str, version_no: int) -> dict:

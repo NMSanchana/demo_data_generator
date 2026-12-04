@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import logging
 import os
 import time
@@ -969,8 +970,15 @@ async def save_row(request: SaveRowRequest, raw_request: Request):
     login_header = session.header_text  # the same, as the text APM receives in the Login header
 
     row_fields = list(request.row.keys())  # the generated row's own field names help pick the right module
+    original_row = copy.deepcopy(request.row)  # as received: used to find the stored row afterwards, whatever the mapping does
+    push_target = session.database or session.target_name  # which APM database this row goes to
     resolution = await resolve_apm_schema(request.module, request.screen, field_hints=row_fields)
     if not resolution.get("ok"):
+        if request.profile_id:
+            await run_store.record_push(
+                request.profile_id, ok=False, message=str(resolution.get("error") or "Not saved"), target=push_target,
+                row_id=request.row_id, screen_id=request.screen_id, screen=request.screen, row=original_row,
+            )
         return SaveRowResponse(ok=False, error=resolution.get("error"), login_warnings=login_warnings(login))
 
     option_codes, kms_limits, lookup_fields = await _screen_rules(request.screen_id)
@@ -1109,6 +1117,18 @@ async def save_row(request: SaveRowRequest, raw_request: Request):
         await key_history.record_duplicate_from_error(
             request.profile_id, request.screen_id, request.screen, {**request.row, **mapping["body"]},
             f"{result.get('error') or ''} {result.get('detail') or ''}", schema_name,
+        )
+
+    # keep the outcome on the stored row, so the profile's data page shows it later
+    if request.profile_id:
+        reason = None
+        if not result["ok"]:
+            reason = str(result.get("error") or "Not saved")
+            if result.get("detail") and str(result["detail"]) not in reason:
+                reason = f"{reason} — {result['detail']}"
+        await run_store.record_push(
+            request.profile_id, ok=bool(result["ok"]), message=reason, target=push_target,
+            row_id=request.row_id, screen_id=request.screen_id, screen=request.screen, row=original_row,
         )
 
     return SaveRowResponse(

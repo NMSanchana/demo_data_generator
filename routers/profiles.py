@@ -48,7 +48,11 @@ async def save_profile(body: dict):
 
 @router.delete("/DeleteProfile/{profile_id}")
 async def remove_profile(profile_id: str):
-    ok = await profiles_service.delete_profile(profile_id)
+    try:
+        ok = await profiles_service.delete_profile(profile_id)
+    except profiles_service.ProfileDatabaseError as e:
+        # the database could not be dropped: the profile is still there, so the user can retry
+        raise HTTPException(status_code=500, detail=str(e))
     if not ok:
         raise HTTPException(status_code=404, detail="Profile not found")
     return {"ok": True}
@@ -125,10 +129,11 @@ async def get_screen_rows(
     q: str | None = None,
     scope: str | None = Query(None, pattern="^(all|existing|new)$", description="new = rows the latest 'add rows' added"),
     only_run_id: int | None = None,
+    push: str | None = Query(None, pattern="^(all|saved|failed|new|unsaved)$", description="saved / failed / new (never pushed) / unsaved (not saved in APM)"),
 ):
-    """One page of a screen version's rows (search with q). Each row says whether it is new (is_new)."""
+    """One page of a screen version's rows (search with q). Each row says whether it is new (is_new) and whether it was pushed to APM."""
     await _require_profile(profile_id)
-    page = await run_store.get_rows(profile_id, screen_version_id, offset, limit, q, only_run_id=only_run_id, scope=scope)
+    page = await run_store.get_rows(profile_id, screen_version_id, offset, limit, q, only_run_id=only_run_id, scope=scope, push=push)
     if page is None:
         raise HTTPException(status_code=404, detail="Version not found")
     return page

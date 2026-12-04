@@ -10,6 +10,10 @@ from service.postgres_client import get_pool
 
 logger = logging.getLogger(__name__)
 
+class ProfileDatabaseError(Exception):
+    """The profile's database could not be dropped, so the profile was NOT deleted (nothing is left half-deleted)."""
+
+
 PROFILE_FIELDS = ("name", "description", "status", "selections", "overrides")
 APPLICABILITY_LABELS = {"critical": "Critical", "optional": "Optional", "not_applicable": "Not applicable"}
 MAX_LISTED = 50  # most ids kept in an entry's meta
@@ -148,14 +152,30 @@ async def upsert_profile(p: dict) -> dict:
 async def delete_profile(profile_id: str) -> bool:
     """Delete the profile AND drop its database with every version in it.
 
-    In ONE transaction of the main database: the profile row, its summary row and a history entry. The generation
-    events already mirrored into ddpa_generation_log are kept on purpose, so History still shows what happened."""
+    The database is dropped FIRST. If that fails, ProfileDatabaseError is raised and the profile is left as it was,
+    so nothing is orphaned and the user can simply try again. Only once the database is gone does ONE transaction of
+    the main database remove the profile row, its summary row and write a history entry. The generation events
+    already mirrored into ddpa_generation_log are kept on purpose, so History still shows what happened.
+    Returns False when the profile does not exist."""
     existing = await get_profile(profile_id)
     if existing is None:
         return False
     db_name = existing.get("db_name") or profile_db.db_name_for(profile_id)
 
     pool = get_pool()
+    async with pool.acquire() as conn:
+        shared = await conn.fetchval("SELECT 1 FROM ddpa_profiles WHERE db_name = $1 AND id <> $2", db_name, profile_id)
+
+    if shared:
+        # never drop a database that another profile still points at
+        logger.warning("profile_db: %s is also used by another profile; not dropping it", db_name)
+    else:
+        try:
+            await profile_db.drop_database(db_name)
+        except Exception as e:  # noqa: BLE001
+            logger.exception("profile_db: could not drop %s while deleting profile %s", db_name, profile_id)
+            raise ProfileDatabaseError(f"The database {db_name} could not be deleted, so the profile was kept. {e}") from e
+
     async with pool.acquire() as conn:
         async with conn.transaction():
             result = await conn.execute("DELETE FROM ddpa_profiles WHERE id = $1", profile_id)
@@ -165,15 +185,10 @@ async def delete_profile(profile_id: str) -> bool:
             await audit_service.log(
                 conn=conn, entity_type="profile", action="deleted", profile_id=profile_id,
                 entity_id=profile_id, entity_name=existing.get("name"),
-                summary=f"Deleted profile '{existing.get('name') or profile_id}' and its stored data.",
+                summary=f"Deleted profile '{existing.get('name') or profile_id}' and its database.",
                 before=_snapshot(existing) | {"id": profile_id},
                 meta={"db_name": db_name},
             )
-
-    try:
-        await profile_db.drop_database(db_name)
-    except Exception:  # noqa: BLE001 -- the profile is already gone; leave the DB and say so in the log
-        logger.exception("profile_db: could not drop %s after deleting profile %s -- drop it manually", db_name, profile_id)
     return True
 
 
