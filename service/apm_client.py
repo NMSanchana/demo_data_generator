@@ -50,13 +50,14 @@ def _extract_detail(parsed) -> str | None:
     return None
 
 
-async def execute_save(path_prefix: str, endpoint_path: str, login_header: str, body: dict) -> dict:
+async def execute_save(path_prefix: str, endpoint_path: str, login_header: str, body: dict, api_host: str | None = None) -> dict:
     """POST a single row to a real APM Save* endpoint. Returns
     {"ok", "status_code", "response", "error", "detail", "url"}.
 
     The Login header is sent exactly as given (only stray newlines removed) and encoded as
-    UTF-8 bytes, so a login holding non-ASCII characters (e.g. a user name) cannot crash httpx."""
-    url = call_url(path_prefix, endpoint_path)
+    UTF-8 bytes, so a login holding non-ASCII characters (e.g. a user name) cannot crash httpx.
+    api_host is the APM server of the chosen target; without it the host from .env is used."""
+    url = call_url(path_prefix, endpoint_path, api_host)
     header_value = clean_header(login_header).encode("utf-8")
     logger.info("apm save -> %s  body=%s", url, json.dumps(body, default=str)[:1500])
 

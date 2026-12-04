@@ -227,6 +227,21 @@ CREATE TABLE IF NOT EXISTS ddpa_learned_values (
     PRIMARY KEY (schema_norm, field_norm)
 );
 
+-- ── APM targets ─────────────────────────────────────────────────────────────
+-- The APM databases rows can be pushed to (service/apm_targets.py). Holds where to log in and as whom; NEVER a password
+-- (the password is typed at push time). header_overrides = optional {Login-header field: value} for values that differ per server.
+CREATE TABLE IF NOT EXISTS ddpa_apm_targets (
+    id               TEXT PRIMARY KEY,
+    name             TEXT NOT NULL,
+    login_url        TEXT NOT NULL,
+    api_host         TEXT NOT NULL,
+    database_name    TEXT NOT NULL,
+    user_code        TEXT NOT NULL,
+    header_overrides JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- One note so the history does not look empty; changes made before this existed were not recorded and are not invented.
 INSERT INTO ddpa_audit_log (entity_type, entity_id, entity_name, action, summary)
 SELECT 'system', 'history', 'Change history', 'created',

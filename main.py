@@ -24,7 +24,8 @@ from models import (
 )
 from workflow.graph import generator_graph
 from service.apm_client import execute_save
-from service.apm_session import parse_login, login_warnings
+from service.apm_session import login_warnings
+from service import apm_auth, apm_targets
 from service import feature_resolver, relationship_planner, option_plan
 from service.postgres_client import init_pool, close_pool
 from service import profile_db, run_store, kms_catalog, job_store, stats_service, key_history, column_limits, unique_fields
@@ -42,7 +43,7 @@ from tools.row_mapper import map_row_to_schema
 from localedata.domain import DOMAIN_LIST
 from localedata import apm_modules
 from service.table_setup import run_migrations
-from routers import profiles, dimensions, dashboard, kms, audit
+from routers import profiles, dimensions, dashboard, kms, audit, apm
 
 load_dotenv()
 
@@ -100,6 +101,7 @@ app.include_router(dimensions.router)
 app.include_router(dashboard.router)
 app.include_router(kms.router)
 app.include_router(audit.router)
+app.include_router(apm.router)  # APM targets + push sessions (/apm/...)
 
 
 async def _startup_backfill() -> None:
@@ -139,13 +141,18 @@ def get_domains() -> dict:
     return {"domains": DOMAIN_LIST}
 
 
-@app.get("/meta/apm", summary="Which APM host rows are pushed to (read from .env) and whether pushing is switched on")
-def get_apm_info() -> dict:
+@app.get("/meta/apm", summary="Whether pushing is switched on and how many APM targets are saved (rows go to the target chosen at push time)")
+async def get_apm_info() -> dict:
     try:
         host = apm_modules._apm_api_host()
     except RuntimeError:
         host = None  # APM_DOC_HOST / APM_API_HOST not set in .env
-    return {"enabled": APM_ENABLED, "host": host}
+    try:
+        target_count = await apm_targets.count_targets()
+    except Exception:  # noqa: BLE001 -- the status line must never fail because the targets table is unreadable
+        logger.exception("could not count the APM targets")
+        target_count = 0
+    return {"enabled": APM_ENABLED, "host": host, "target_count": target_count}
 
 
 # ---------------------------------------------------------------------
@@ -947,15 +954,19 @@ MAX_FIX_RETRIES = int(os.getenv("SAVE_ROW_MAX_FIX_RETRIES", "25"))
 
 @app.post("/save-row", response_model=SaveRowResponse)
 async def save_row(request: SaveRowRequest, raw_request: Request):
-    login_header = raw_request.headers.get("Login", "")
-    if not login_header.strip():
-        raise HTTPException(status_code=400, detail="A Login header is required to save to APM.")
-
-    # The header itself is forwarded to APM unchanged; here we only READ it to fill system fields
-    # and to catch a malformed paste early with a clear message.
-    login, login_problem = parse_login(login_header)
-    if login is None:
-        return SaveRowResponse(ok=False, error=login_problem)
+    # The person connected to an APM target (Connect on the Generator page): the browser sends that session's id. The
+    # real Login header and the target's APM server are kept here (service/apm_auth.py), never typed or pasted.
+    token = raw_request.headers.get("X-Apm-Session", "").strip()
+    if not token:
+        raise HTTPException(status_code=400, detail="Connect to an APM target first (choose the target and enter its password).")
+    session = apm_auth.get_session(token)
+    if session is None:
+        raise HTTPException(
+            status_code=401,
+            detail="The APM connection has ended (it expires after a while, and ends when the server restarts). Connect to the APM target again.",
+        )
+    login = session.header              # the Login header as a dict: row mapping reads the identity/audit fields from it
+    login_header = session.header_text  # the same, as the text APM receives in the Login header
 
     row_fields = list(request.row.keys())  # the generated row's own field names help pick the right module
     resolution = await resolve_apm_schema(request.module, request.screen, field_hints=row_fields)
@@ -981,7 +992,7 @@ async def save_row(request: SaveRowRequest, raw_request: Request):
             if fname in m["body"]:
                 m["body"][fname] = new_value
         fixer.apply(m["body"])  # candidate values under test for fields the row does not carry
-        r = await execute_save(res["path_prefix"], res["endpoint_path"], login_header, m["body"])
+        r = await execute_save(res["path_prefix"], res["endpoint_path"], login_header, m["body"], session.api_host)
         return m, r
 
     def limit_of(field: str) -> int | None:

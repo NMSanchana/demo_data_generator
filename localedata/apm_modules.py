@@ -87,5 +87,7 @@ def swagger_url(path_prefix: str, module_name: str) -> str:
     return f"{_apm_doc_host()}/{path_prefix}/swagger/{module_name}/swagger.json"
 
 
-def call_url(path_prefix: str, endpoint_path: str) -> str:
-    return f"{_apm_api_host()}/{path_prefix}{endpoint_path}"
+def call_url(path_prefix: str, endpoint_path: str, host: str | None = None) -> str:
+    """host = the APM server of the chosen target; without it the host from .env (APM_API_HOST / APM_DOC_HOST) is used."""
+    base = _clean_host(host) if host else _apm_api_host()
+    return f"{base}/{path_prefix}{endpoint_path}"
