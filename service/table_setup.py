@@ -233,6 +233,7 @@ CREATE TABLE IF NOT EXISTS ddpa_learned_values (
 CREATE TABLE IF NOT EXISTS ddpa_apm_targets (
     id               TEXT PRIMARY KEY,
     name             TEXT NOT NULL,
+    server           TEXT NOT NULL DEFAULT 'qcws',
     login_url        TEXT NOT NULL,
     api_host         TEXT NOT NULL,
     database_name    TEXT NOT NULL,
@@ -249,9 +250,24 @@ SELECT 'system', 'history', 'Change history', 'created',
 WHERE NOT EXISTS (SELECT 1 FROM ddpa_audit_log WHERE entity_type = 'system' AND entity_id = 'history');
 """
 
+# `CREATE TABLE IF NOT EXISTS` does not add a column to target tables created by the previous URL-based version.
+APM_TARGET_SERVER_MIGRATION = """
+ALTER TABLE ddpa_apm_targets ADD COLUMN IF NOT EXISTS server TEXT;
+UPDATE ddpa_apm_targets
+   SET server = CASE
+       WHEN lower(api_host) LIKE '%api-qcls.%' THEN 'qcls'
+       WHEN lower(api_host) LIKE '%api-dev.%' THEN 'dev'
+       ELSE 'qcws'
+   END
+ WHERE server IS NULL OR server = '';
+ALTER TABLE ddpa_apm_targets ALTER COLUMN server SET DEFAULT 'qcws';
+ALTER TABLE ddpa_apm_targets ALTER COLUMN server SET NOT NULL;
+"""
+
 
 async def run_migrations() -> None:
     pool = get_pool()
     async with pool.acquire() as conn:
         await conn.execute(CREATE_TABLES)
+        await conn.execute(APM_TARGET_SERVER_MIGRATION)
     logger.info("DB migrations complete -- all DEMO DATA platform tables ready.")

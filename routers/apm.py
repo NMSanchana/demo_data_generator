@@ -5,7 +5,7 @@ sends that id (X-Apm-Session) with every /save-row, and the server attaches the 
 """
 
 from fastapi import APIRouter, Header, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from service import apm_auth, apm_targets
 
@@ -14,11 +14,9 @@ router = APIRouter(prefix="/apm", tags=["apm"])
 
 class TargetBody(BaseModel):
     name: str = ""
-    login_url: str = ""
-    api_host: str = ""
+    server: str = ""
     database_name: str = ""
     user_code: str = ""
-    header_overrides: dict = Field(default_factory=dict)
 
 
 class PasswordBody(BaseModel):
