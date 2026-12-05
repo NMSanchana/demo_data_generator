@@ -100,11 +100,32 @@ def enforce_majority_active(rows: list[dict], field: str, ratio: float | None = 
     return n - len(inactive_idx), len(inactive_idx)
 
 
-def coerce_for_schema(value, field_schema: dict | None):
-    """The flag in the type APM's save form has for it. Values that are not a yes/no are returned unchanged."""
+def apm_inverted() -> bool:
+    """APM's IsActive works the other way round: 0 = active, 1 = inactive (a record pushed with 1 is hidden from APM's lists).
+    ACTIVE_FLAG_INVERTED=0 in .env switches this off. The SCREEN always shows true = active; only the pushed value is flipped."""
+    return os.getenv("ACTIVE_FLAG_INVERTED", "1").strip().lower() not in ("0", "false", "no", "off", "")
+
+
+def _inverted_for(name) -> bool:
+    return bool(name) and apm_inverted() and _norm(name).endswith("isactive")
+
+
+def meaning(name, apm_value) -> bool | None:
+    """What a flag value held by APM MEANS (True = active), after APM's own convention."""
+    b = to_bool(apm_value)
+    if b is None:
+        return None
+    return (not b) if _inverted_for(name) else b
+
+
+def coerce_for_schema(value, field_schema: dict | None, name: str | None = None):
+    """The flag in the type APM's save form has for it (and in APM's own meaning: see apm_inverted). Values that are not a
+    yes/no are returned unchanged."""
     b = to_bool(value)
     if b is None:
         return value
+    if _inverted_for(name):
+        b = not b
     ftype = (field_schema or {}).get("type")
     if ftype == "boolean":
         return b

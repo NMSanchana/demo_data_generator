@@ -62,9 +62,20 @@ def _key(text: Any) -> str:
     return re.sub(r"[^a-z0-9]", "", str(text).lower())
 
 
+# "Select Type", "Choose one", "Please select an option", "-- Select --": a prompt of the dropdown, never a real option.
+_PLACEHOLDER_LABEL = re.compile(
+    r"^\W*(please\s+)?(select|choose|pick)(\s+(an?|the))?(\s+(one|option|value|type|item|from list))?\W*$", re.I
+)
+
+
 def is_placeholder(label: Any) -> bool:
     k = _key(label)
-    return k == "" or k in _PLACEHOLDER_KEYS
+    return k == "" or k in _PLACEHOLDER_KEYS or _PLACEHOLDER_LABEL.match(str(label).strip()) is not None
+
+
+def _empty_value(v: Any) -> bool:
+    """The code of a dropdown prompt: PIE keeps {"value": "", "label": "Select Type"} as the first entry."""
+    return v is None or (isinstance(v, str) and v.strip() == "")
 
 
 def humanize(label: str) -> str:
@@ -87,6 +98,8 @@ def clean_options(raw: Any) -> list[dict]:
     for it in raw if isinstance(raw, list) else []:
         if isinstance(it, dict):
             value, label = it.get("value"), it.get("label")
+            if "value" in it and _empty_value(value):
+                continue  # an option without a code is the dropdown's prompt (Select Type), not a value
         else:
             value, label = it, it
         if isinstance(value, bool) or isinstance(label, bool):
@@ -557,3 +570,45 @@ def fill_seed_fields(rows: list[dict], fields: list[dict], seed_rows: list[dict]
                 row[f] = s[key]
                 n += 1
     return n
+
+# ----------------------------------------------------------------------
+# What is shown must be a real option
+# ----------------------------------------------------------------------
+
+def snap_to_options(rows: list[dict], fields: list[dict], skip: set[str] | None = None) -> list[str]:
+    """Makes every cell of a closed-list field (DomainType: Production / Quality / Maintenance / General) hold the LABEL of
+    one real option, because the label is what the screen shows and what is pushed (the code is found from it at push time).
+
+      - a cell holding the option's code (3) becomes its label (General);
+      - a cell holding a placeholder ('Select Type'), an empty value or anything outside the list gets the next real option,
+        in rotation, so all options stay in use.
+    Returns one plain sentence per field that needed a correction. Nothing here calls the LLM."""
+    notes: list[str] = []
+    skip = skip or set()
+    for cf in closed_fields(fields):
+        name = cf["name"]
+        if name in skip:
+            continue
+        labels = cf["options"]
+        by_label = {norm_value(lb): lb for lb in labels}
+        by_code = {norm_value(code): lb for lb, code in cf["codes"].items()}
+        turned, replaced = 0, 0
+        for i, row in enumerate(rows):
+            if name not in row:
+                continue
+            cur = norm_value(row.get(name))
+            if cur in by_label:
+                if row[name] != by_label[cur]:
+                    row[name] = by_label[cur]  # same option, written exactly as the list has it
+                continue
+            if cur in by_code:
+                row[name] = by_code[cur]
+                turned += 1
+                continue
+            row[name] = labels[(replaced + i) % len(labels)]
+            replaced += 1
+        if turned:
+            notes.append(f"{cf['label']}: {turned} code(s) written as the option name they stand for.")
+        if replaced:
+            notes.append(f"{cf['label']}: {replaced} value(s) that are not a real option (placeholder, empty or unknown) were replaced with real options: {', '.join(labels[:6])}.")
+    return notes

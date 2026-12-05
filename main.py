@@ -698,6 +698,12 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
             geography_resolved_yet = True
 
         rows = final_state.get("generated_rows") or []
+        # A closed-list field (DomainType) shows a REAL option, never a dropdown prompt such as "Select Type", an empty cell or
+        # a stray number: what is shown here is exactly what is pushed (the code is found from the label at push time).
+        if rows:
+            for n in option_plan.snap_to_options(rows, ctx["fields"], skip=set(parent_values or {})):
+                notes.append(n)
+                log.warning(n, sname)
         # An active flag (IsActive): most rows active, only a few inactive, real booleans in every row. A child screen
         # (Skill Group -> Skill Domain) can then only pick from a good pool of active parents.
         active_field = active_flags.find_field([f["field_name"] for f in ctx["fields"] if f.get("field_name")])
@@ -1004,6 +1010,12 @@ async def save_row(request: SaveRowRequest, raw_request: Request):
             request.row, res["scalar_fields"], request.screen, login, option_codes, learned, kms_limits,
             learned_types, learned_vals,
         )
+        if m.get("invalid_options"):
+            # Never send a value that is not what the row shows: say which cell is wrong instead.
+            return m, {
+                "ok": False, "status_code": None, "response": None, "detail": None, "url": None,
+                "error": "Not sent: " + "; ".join(m["invalid_options"]) + ". Fix the value in the row and push it again.",
+            }
         for fname, new_value in overrides.items():
             if fname in m["body"]:
                 m["body"][fname] = new_value
@@ -1107,7 +1119,19 @@ async def save_row(request: SaveRowRequest, raw_request: Request):
         if fname in mapping["body"] and result["ok"]:
             fix_notes.append(f"{fname}: '{originals.get(fname)}' -> '{new_value}' (the original already exists in APM under a unique key)")
 
+    pushed_values: dict[str, object] = {}
     if result["ok"]:
+        # What APM now holds must equal what the screen shows. Text the push had to change (a code that already existed in APM,
+        # a value cut to its column width) is written back to the row; the response lists it so the screen can show it too.
+        for k, v in mapping["body"].items():
+            if k in original_row and isinstance(v, str) and isinstance(original_row[k], str) and original_row[k] != v:
+                pushed_values[k] = v
+        note = apm_lookup.remember_saved(
+            response=result.get("response"), body=mapping["body"], row=original_row,
+            scalar_fields=resolution["scalar_fields"], api_host=session.api_host, scope=push_target or "",
+        )
+        if note:
+            fix_notes.append(note)
         await fixer.on_success()  # what was under test is now known to satisfy the database: remember it for everyone
         if os.getenv("VERIFY_ACTIVE_AFTER_PUSH", "1") != "0":
             warning = await apm_lookup.verify_active(
@@ -1159,9 +1183,11 @@ async def save_row(request: SaveRowRequest, raw_request: Request):
         await run_store.record_push(
             request.profile_id, ok=bool(result["ok"]), message=reason, target=push_target,
             row_id=request.row_id, screen_id=request.screen_id, screen=request.screen, row=original_row,
+            pushed_values=pushed_values or None,
         )
 
     return SaveRowResponse(
+        pushed_values=pushed_values,
         ok=result["ok"], status_code=result["status_code"],
         error=result["error"], detail=result.get("detail"), url=result.get("url"),
         response=result["response"],

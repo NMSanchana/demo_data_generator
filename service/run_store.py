@@ -675,6 +675,7 @@ async def get_rows(
 async def record_push(
     profile_id: str, *, ok: bool, message: str | None, target: str | None,
     row_id: int | None = None, screen_id: str | None = None, screen: str | None = None, row: dict | None = None,
+    pushed_values: dict | None = None,
 ) -> int | None:
     """Remember on the STORED row that it was pushed to APM (or that the push failed), so the state is still there
     whenever the profile's data is opened again. Never raises. Returns the id of the row it marked, or None.
@@ -710,6 +711,9 @@ async def record_push(
                     "WHERE id = $1 RETURNING id",
                     row_id, target,
                 )
+                if done is not None and pushed_values:
+                    # the row must show what APM now holds (a code that was made unique, a value cut to fit its column)
+                    await conn.execute("UPDATE dd_rows SET data = data || $2::jsonb WHERE id = $1", row_id, pushed_values)
             else:
                 done = await conn.fetchval(
                     "UPDATE dd_rows SET push_status = 'failed', push_message = $2, pushed_at = NOW(), push_target = $3 "

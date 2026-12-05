@@ -30,10 +30,26 @@ def _stable_index_for_text(value: str, modulus: int) -> int:
     return int(digest, 16) % modulus
 
 
+class InvalidOption(ValueError):
+    """The row holds something that is not one of the field's real options."""
+
+
 def _coerce_value(field_name: str, value, field_schema: dict, codes: dict | None = None):
     field_schema = field_schema or {}
     field_type = field_schema.get("type")
     field_format = field_schema.get("format")
+
+    # A closed list from PIE (DomainType: Production 0, Quality 1, Maintenance 2, General 3). What the screen shows is what is
+    # pushed: the label is turned into ITS code, a code already in the row is kept, and anything else is refused. It is never
+    # guessed (the old hash-based guess is how 'Select Type' and numbers like 6, 7, 8 reached APM).
+    if codes and not _is_empty(value):
+        key = str(value).strip().casefold()
+        if key in codes:
+            return _convert_code(codes[key], field_type)
+        for code in codes.values():
+            if str(code).strip().casefold() == key:
+                return _convert_code(code, field_type)
+        raise InvalidOption(f"'{value}' is not one of the valid options ({', '.join(sorted({str(k) for k in codes}))})")
 
     # The exact code of the option shown in the row (PIE: 2 = "Direct Income"). Used before any guessing.
     if codes and isinstance(value, str) and value.strip().casefold() in codes:
@@ -55,6 +71,9 @@ def _coerce_value(field_name: str, value, field_schema: dict, codes: dict | None
 
     if field_type == "integer" and isinstance(value, bool):
         return int(value)
+
+    if field_type == "integer" and isinstance(value, str) and not value.strip():
+        return None  # an empty cell stays empty: it is reported as missing when the field is required, never invented
 
     if field_type == "integer" and isinstance(value, str):
         # A numeric string ("42") is a legitimate integer value — just cast it.
@@ -79,22 +98,10 @@ def _coerce_value(field_name: str, value, field_schema: dict, codes: dict | None
         # ("DomainType must be 0-4 ...") -- worse than just being
         # semantically wrong. Only fall back to the generic ceiling when
         # nothing about the field's valid range is known at all.
+        # Never guess: a made-up number is a wrong value in APM that looks right on screen.
         if enum_values:
-            logger.warning(
-                "row_mapper: field %r has enum values %r but %r didn't match any "
-                "label — guessing a value FROM the real enum domain, still NOT "
-                "semantically correct",
-                field_name, enum_values, value,
-            )
-            index = _stable_index_for_text(value, len(enum_values))
-            return enum_values[index]
-
-        logger.warning(
-            "row_mapper: field %r has no enum metadata to match %r against — "
-            "guessing a small integer, value will NOT be semantically correct",
-            field_name, value,
-        )
-        return _stable_index_for_text(value, _LAST_RESORT_CEILING)
+            raise InvalidOption(f"'{value}' matches none of the values APM accepts here ({', '.join(map(str, enum_values))})")
+        raise InvalidOption(f"'{value}' is text, but APM wants a number here and nothing says which number it stands for")
 
     if field_type == "number" and isinstance(value, str):
         try:
@@ -107,6 +114,17 @@ def _coerce_value(field_name: str, value, field_schema: dict, codes: dict | None
         return value.strip().lower() in ("true", "1", "yes")
 
     return value
+
+
+def _convert_code(code, field_type):
+    try:
+        if field_type == "integer":
+            return int(code)
+        if field_type == "number":
+            return float(code)
+    except (TypeError, ValueError):
+        pass
+    return str(code) if field_type == "string" else code
 
 
 def _is_empty(value) -> bool:
@@ -305,6 +323,7 @@ async def map_row_to_schema(
     unmatched_apm_fields: list[str] = []
     adjusted_fields: list[str] = []
     unverified_fields: list[str] = []
+    invalid_options: list[str] = []   # values the row holds that are not real options: the row is not sent
     learned_types = learned_types or {}
     learned_values = learned_values or {}
     learned_limits = learned_limits or {}
@@ -366,9 +385,13 @@ async def map_row_to_schema(
                 missing_required_fields.append(field_name)
             continue
 
-        value = _coerce_value(field_name, row[matched_key], field_schema, (option_codes or {}).get(matched_key))
+        try:
+            value = _coerce_value(field_name, row[matched_key], field_schema, (option_codes or {}).get(matched_key))
+        except InvalidOption as e:
+            invalid_options.append(f"{matched_key}: {e}")
+            continue
         if active_flags.is_active_field(field_name):
-            value = active_flags.coerce_for_schema(row[matched_key], field_schema)  # one format, whatever the row held
+            value = active_flags.coerce_for_schema(row[matched_key], field_schema, field_name)  # one format, in APM's own meaning of the flag
 
         # Fit to the smallest known size limit BEFORE sending, so a too-long value never reaches APM.
         known = [
@@ -469,5 +492,6 @@ async def map_row_to_schema(
         "filled_from_login": filled_from_login,
         "adjusted_fields": adjusted_fields,
         "unverified_fields": unverified_fields,
+        "invalid_options": invalid_options,
         "from_row_fields": from_row_fields,
     }

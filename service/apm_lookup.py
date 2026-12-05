@@ -42,11 +42,18 @@ CACHE_SECONDS = 600
 KNOWN_LOOKUPS: dict[str, dict] = {}
 
 _ID_CACHE: dict[tuple, tuple[float, int, bool | None]] = {}   # key -> (time, id, active)
+# Ids APM handed back when WE saved a parent in this server's life: (api host, target, stem, code or name) -> id. The most
+# reliable source: no lookup, no paging, and it is the exact record that was pushed (also when its code was renamed).
+_SAVED_IDS: dict[tuple, int] = {}
 _OP_CACHE: dict[tuple, tuple[str, str]] = {}                  # (host, prefix, stem) -> (method, path) that worked
 
 _SYSTEM_ID = re.compile(r"(createdby|modifiedby|tenant|source|client|user|role|ou|version|session|device|app|server|realm)id$", re.I)
 _WRITE_WORDS = ("save", "delete", "remove", "update", "import", "export", "upload", "validate", "check", "insert", "create")
-_PAGE_KEYS = {"pagesize": 5000, "pagenumber": 1, "pageno": 1, "pageindex": 1, "page": 1, "top": 5000, "limit": 5000}
+# APM's own list calls (GetSkillDomainList?FirstNumber=1&MaxResult=...) page with FirstNumber / MaxResult, so those are opened wide too.
+_PAGE_KEYS = {
+    "pagesize": 5000, "pagenumber": 1, "pageno": 1, "pageindex": 1, "page": 1, "top": 5000, "limit": 5000,
+    "firstnumber": 1, "maxresult": 5000, "maxresults": 5000, "startindex": 0, "skip": 0, "take": 5000,
+}
 
 
 def _norm(text) -> str:
@@ -135,7 +142,11 @@ def _build_request(op: dict, code: str | None) -> tuple[dict | None, dict | None
 # calling it and reading the answer
 # ----------------------------------------------------------------------------------------------------------------------
 
+_LAST_CALL_NOTE: dict[str, str] = {"why": ""}  # what the latest _call saw, for a message that says what really happened
+
+
 async def _call(method: str, url: str, login_header: str, params, body):
+    _LAST_CALL_NOTE["why"] = ""
     try:
         async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
             resp = await client.request(
@@ -145,9 +156,11 @@ async def _call(method: str, url: str, login_header: str, params, body):
             )
     except httpx.HTTPError as e:
         logger.info("apm lookup: %s %s failed to connect: %s", method, url, e)
+        _LAST_CALL_NOTE["why"] = "could not connect"
         return None
     if resp.is_error:
         logger.info("apm lookup: %s %s -> HTTP %s", method, url, resp.status_code)
+        _LAST_CALL_NOTE["why"] = f"HTTP {resp.status_code}"
         return None
     try:
         return resp.json()
@@ -207,7 +220,7 @@ def _id_of(item: dict, stem: str) -> int | None:
 def _active_of(item: dict) -> bool | None:
     for k, v in item.items():
         if active_flags.is_active_field(k):
-            return active_flags.to_bool(v)
+            return active_flags.meaning(k, v)
     return None
 
 
@@ -233,19 +246,84 @@ async def _find_record(
     if not ops:
         return None, f"no read call for '{stem}' was found in APM's API"
 
+    tried: list[str] = []
     for op in ops:
         params, body = _build_request(op, code)
         parsed = await _call(op["method"], call_url(path_prefix, op["path"], api_host), login_header, params, body)
+        label = f"{op['method']} {op['path']}"
         if parsed is None:
+            tried.append(f"{label}: failed ({_LAST_CALL_NOTE['why'] or 'no answer'})")
             continue
         items = _items(parsed)
         if not items:
+            tried.append(f"{label}: answered but returned no records")
             continue
         hit = _match(items, stem, code)
         if hit is not None:
             _OP_CACHE[scope] = (op["method"], op["path"])
             return hit, None
-    return None, "no record with that code came back from APM"
+        tried.append(f"{label}: read {len(items)} record(s), none named '{code}'")
+    return None, "no record with that code came back from APM (" + "; ".join(tried or ["no read call could be tried"]) + ")"
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# public: remember the id APM gives a record we saved
+# ----------------------------------------------------------------------------------------------------------------------
+
+_CACHE_KEY_ID = re.compile(r":(-?\d+):\d+\s*$")
+
+
+def extract_saved_id(response, stem: str) -> int | None:
+    """The id APM gave the record it just saved, when the answer carries one (an id key, or a record in Body / ResponseObject).
+    The save answer of Skill Domain has none, so None is the normal result there."""
+    try:
+        if not isinstance(response, dict):
+            return None
+        for k, v in response.items():
+            if _norm(k) in (f"{stem}id", "id") and isinstance(v, int) and not isinstance(v, bool) and v != 0:
+                return v
+        for name in ("ResponseObject", "Body"):
+            raw = response.get(name)
+            if isinstance(raw, str) and raw.strip()[:1] in "[{":
+                try:
+                    node = json.loads(raw)
+                except ValueError:
+                    continue
+                node = node[0] if isinstance(node, list) and node else node
+                if isinstance(node, dict):
+                    got = _id_of(node, stem)
+                    if got:
+                        return got
+        # NOT the CacheKey ("Skill:Domain:-1399999868:0"): that number is the same for every record (a cache scope), it is
+        # not the record's id. Without an id of its own in the answer, the id is read back from APM when a child needs it.
+    except Exception:  # noqa: BLE001
+        logger.exception("apm lookup: could not read the saved id")
+    return None
+
+
+def remember_saved(*, response, body: dict, row: dict, scalar_fields: dict, api_host: str | None, scope: str) -> str | None:
+    """After a successful save: keep APM's id of the record under its code and its name (as pushed AND as generated), so a child
+    screen (Skill Group -> DomainId) finds it at once. Returns a note for the push log, or None."""
+    try:
+        own = next((n for n in scalar_fields if n.endswith("Id") and len(n) > 2), None)
+        if not own:
+            return None
+        stem = _norm(own[:-2])
+        rid = extract_saved_id(response, stem)
+        if rid is None:
+            return None  # normal for screens whose save answer has no id: it is looked up in APM when a child screen needs it
+        texts = set()
+        for src in (body, row):
+            for k, v in (src or {}).items():
+                kn = _norm(k)
+                if isinstance(v, str) and v.strip() and (kn.endswith("code") or kn.endswith("name")) and _norm(k).startswith(stem):
+                    texts.add(v.strip().casefold())
+        for t in texts:
+            _SAVED_IDS[(api_host or "", scope, stem, t)] = rid
+        return f"{own}: APM gave this record id {rid}" if texts else None
+    except Exception:  # noqa: BLE001
+        logger.exception("apm lookup: could not remember the saved id")
+        return None
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -303,6 +381,11 @@ async def fill_foreign_ids(
                 continue
 
             cache_key = (api_host or "", scope, stem, value.strip().casefold())
+            saved = _SAVED_IDS.get(cache_key)
+            if saved is not None:
+                body[field] = saved
+                notes.append(f"{field}: {saved} (id APM gave '{value}' when it was pushed)")
+                continue
             cached = _ID_CACHE.get(cache_key)
             if cached and time.time() - cached[0] < CACHE_SECONDS:
                 body[field] = cached[1]
@@ -318,8 +401,9 @@ async def fill_foreign_ids(
                 parent = stem.capitalize()
                 if record is None and why and why.startswith("no record"):
                     errors.append(f"{parent} '{value}' is not in APM yet, so {field} cannot be filled. Push the {parent} screen first, then push this row again.")
-                elif field in required or record is not None:
-                    errors.append(f"{field} could not be filled for {parent} '{value}': {why or 'APM returned no id for it'}.")
+                else:
+                    # the row names its parent but we have no id for it: sending it would only make APM answer "<Field> is required"
+                    errors.append(f"{field} could not be filled for {parent} '{value}': {why or 'APM returned no id for it'}. Push the {parent} screen first, then push this row again.")
                 continue
             _ID_CACHE[cache_key] = (time.time(), pid, _active_of(record))
             body[field] = pid
@@ -344,7 +428,7 @@ async def verify_active(
         field = active_flags.find_field(list(body.keys()))
         if not field:
             return None
-        sent = active_flags.to_bool(body.get(field))
+        sent = active_flags.meaning(field, body.get(field))
         if sent is None:
             return None
         entity = endpoint_path.strip("/").split("/")[0]

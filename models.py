@@ -269,6 +269,11 @@ class SaveRowResponse(BaseModel):
         description="System/audit fields (CreatedById, TenantId, ...) filled from the Login header.",
     )
     login_warnings: list[str] = Field(default_factory=list, description="Problems spotted in the Login header.")
+    pushed_values: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Text values APM holds that differ from the row as shown (a code made unique, a value cut to its column "
+                    "width). The stored row is updated to them, so the screen shows exactly what was pushed.",
+    )
     response:    Any = None
     missing_required_fields: list[str] = Field(
         default_factory=list,
