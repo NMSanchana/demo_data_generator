@@ -23,7 +23,7 @@ import os
 import re
 from typing import Any
 
-from service import kms_catalog
+from service import active_flags, kms_catalog
 
 logger = logging.getLogger(__name__)
 
@@ -311,7 +311,17 @@ def parent_values_for(
         via = _pick_parent_field(src.get("fields") or [], f.get("fk_column") or "")
         if not via:
             continue
-        vals = _unique_values(src.get("rows") or [], via)
+        src_rows = src.get("rows") or []
+        # Only ACTIVE parent rows may be pointed at: an inactive domain, group ... is not offered by APM's own lookups.
+        active_field = active_flags.find_field([g["field_name"] for g in (src.get("fields") or []) if g.get("field_name")])
+        if active_field:
+            live = active_flags.filter_active(src_rows, active_field)
+            if live and len(live) < len(src_rows):
+                notes.append(f"{f['field_name']}: only the {len(live)} active row(s) of {src.get('name', owner)} are used ({len(src_rows) - len(live)} inactive left out).")
+                src_rows = live
+            elif not live:
+                notes.append(f"{src.get('name', owner)} has no active row, so {f['field_name']} falls back to all of its rows. Make at least one active.")
+        vals = _unique_values(src_rows, via)
         if not vals:
             continue
         values[f["field_name"]] = vals

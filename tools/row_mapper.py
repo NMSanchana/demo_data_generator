@@ -3,7 +3,7 @@ import logging
 import re
 from difflib import SequenceMatcher
 
-from service import column_limits, field_types
+from service import active_flags, column_limits, field_types
 from service import learned_values as lv
 from tools import apm_resolver_fuzzy as fuzzy
 
@@ -339,6 +339,16 @@ async def map_row_to_schema(
         fuzzy_match = fuzzy.resolve_field_name(field_name, sorted(remaining_row_keys))
         if fuzzy_match is not None:
             matched_key, confidence = fuzzy_match
+            # An integer "<Parent>Id" field must never be filled from a text value (a code or a name such as
+            # "MANU-004"): that would be a guess. Such fields are filled with the parent's real APM id right before the
+            # push (service/apm_lookup.py).
+            meta = scalar_fields.get(field_name) or {}
+            text_value = row.get(matched_key)
+            if (
+                meta.get("type") == "integer" and field_name.endswith("Id") and not meta.get("enum") and not meta.get("enum_labels")
+                and isinstance(text_value, str) and text_value.strip() and not re.fullmatch(r"-?\d+", text_value.strip())
+            ):
+                continue
             logger.info(
                 "row_mapper: fuzzy-matched APM field %r to frontend field %r (confidence=%.2f)",
                 field_name, matched_key, confidence,
@@ -357,6 +367,8 @@ async def map_row_to_schema(
             continue
 
         value = _coerce_value(field_name, row[matched_key], field_schema, (option_codes or {}).get(matched_key))
+        if active_flags.is_active_field(field_name):
+            value = active_flags.coerce_for_schema(row[matched_key], field_schema)  # one format, whatever the row held
 
         # Fit to the smallest known size limit BEFORE sending, so a too-long value never reaches APM.
         known = [
@@ -389,6 +401,16 @@ async def map_row_to_schema(
         done = set(filled_from_login)
         unmatched_apm_fields = [f for f in unmatched_apm_fields if f not in done]
         missing_required_fields = [f for f in missing_required_fields if f not in done]
+
+    # A screen with an active flag: its record Status is 1 ("live") unless the row carries a Status of its own. The generic
+    # default of 0 (above) made APM list the pushed records as not live, so they were missing from its lookups.
+    if any(active_flags.is_active_field(f) for f in scalar_fields):
+        for name, value in _targets(scalar_fields, {"Status": 1}).items():
+            if name not in field_matches:
+                body[name] = _fit_type(value, scalar_fields.get(name))
+                adjusted_fields.append(f"{name}: sent 1 (record is live; this screen has an active flag)")
+                if name in unmatched_apm_fields:
+                    unmatched_apm_fields.remove(name)
 
     from_row_fields = sorted(set(field_matches))
 

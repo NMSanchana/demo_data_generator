@@ -31,6 +31,7 @@ from service import feature_resolver, relationship_planner, option_plan
 from service.postgres_client import init_pool, close_pool
 from service import profile_db, run_store, kms_catalog, job_store, stats_service, key_history, column_limits, unique_fields
 from service import apm_errors, field_types, learned_values
+from service import active_flags, apm_lookup
 from service.push_fixer import PushFixer
 from service.run_log import RunLog, plain_error
 from Agents import architecture_agent
@@ -697,6 +698,13 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
             geography_resolved_yet = True
 
         rows = final_state.get("generated_rows") or []
+        # An active flag (IsActive): most rows active, only a few inactive, real booleans in every row. A child screen
+        # (Skill Group -> Skill Domain) can then only pick from a good pool of active parents.
+        active_field = active_flags.find_field([f["field_name"] for f in ctx["fields"] if f.get("field_name")])
+        if active_field and rows:
+            split = active_flags.enforce_majority_active(rows, active_field)
+            if split:
+                log.info(f"{active_field}: {split[0]} active and {split[1]} inactive row(s) (most rows are active).", sname)
         if parent_values:
             replaced = relationship_planner.enforce_parent_values(rows, parent_values)
             if replaced:
@@ -1000,6 +1008,20 @@ async def save_row(request: SaveRowRequest, raw_request: Request):
             if fname in m["body"]:
                 m["body"][fname] = new_value
         fixer.apply(m["body"])  # candidate values under test for fields the row does not carry
+        # Parent ids (Skill Group -> DomainId): APM wants ITS id of the parent, which only exists once the parent was
+        # saved. Look it up by the code the row carries. A parent that is not in APM stops the row with a clear reason.
+        fk = await apm_lookup.fill_foreign_ids(
+            body=m["body"], row=request.row, scalar_fields=res["scalar_fields"],
+            required={k for k, v in res["scalar_fields"].items() if (v or {}).get("is_required")},
+            path_prefix=res["path_prefix"], module_name=res.get("module") or request.module,
+            api_host=session.api_host, login_header=login_header, scope=push_target or "",
+        )
+        m["adjusted_fields"] = [*m.get("adjusted_fields", []), *fk["notes"]]
+        if fk["errors"]:
+            return m, {
+                "ok": False, "status_code": None, "response": None, "detail": None, "url": None,
+                "error": " ".join(fk["errors"]),
+            }
         r = await execute_save(res["path_prefix"], res["endpoint_path"], login_header, m["body"], session.api_host)
         return m, r
 
@@ -1087,6 +1109,14 @@ async def save_row(request: SaveRowRequest, raw_request: Request):
 
     if result["ok"]:
         await fixer.on_success()  # what was under test is now known to satisfy the database: remember it for everyone
+        if os.getenv("VERIFY_ACTIVE_AFTER_PUSH", "1") != "0":
+            warning = await apm_lookup.verify_active(
+                body=mapping["body"], row=request.row, endpoint_path=resolution["endpoint_path"],
+                path_prefix=resolution["path_prefix"], module_name=resolution.get("module") or request.module,
+                api_host=session.api_host, login_header=login_header,
+            )
+            if warning:
+                fix_notes.append(f"WARNING: {warning}")
     already = " ".join(mapping.get("adjusted_fields", []))
     for note in fixer.notes():
         if note.split(":", 1)[0] + ":" not in already:
