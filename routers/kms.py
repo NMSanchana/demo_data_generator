@@ -1,6 +1,6 @@
 from fastapi import APIRouter, HTTPException
 
-from service import kms_catalog, kms_screen_detail
+from service import kms_catalog, kms_screen_detail, kms_coverage
 
 router = APIRouter(prefix="/kms", tags=["kms"])
 
@@ -86,3 +86,23 @@ async def kms_module_overview(module: str, refresh: bool = False):
         return await kms_screen_detail.get_module_overview(module, force=refresh)
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"KMS unavailable: {e}")
+
+
+@router.get("/coverage", summary="How many screens have generated data, per module and per profile")
+async def kms_coverage_overview(refresh: bool = False):
+    """Counted live from the profile databases against the KMS catalog. Nothing extra is stored."""
+    try:
+        return await kms_coverage.get_coverage(force=refresh)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Coverage unavailable: {e}")
+
+
+@router.get("/coverage/modules/{module}", summary="Every screen of one module with the profiles that hold data for it")
+async def kms_coverage_module(module: str, refresh: bool = False):
+    try:
+        detail = await kms_coverage.get_module_coverage(module, force=refresh)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Coverage unavailable: {e}")
+    if detail is None:
+        raise HTTPException(status_code=404, detail=f"'{module}' is not a module in KMS")
+    return detail
