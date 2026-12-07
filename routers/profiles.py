@@ -5,6 +5,7 @@ import re
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import Response
+from pydantic import BaseModel
 from models import PlanPreviewRequest, PlanPreviewResponse
 from service import plan_preview, profile_dbs_service, profiles_service, profile_db, run_store
 
@@ -78,6 +79,26 @@ async def create_profile_db(profile_id: str):
     if not await profiles_service.get_profile(profile_id):
         raise HTTPException(status_code=404, detail="Profile not found")
     return await profile_db.ensure_profile_db(profile_id)
+
+
+class RenameProfileDbRequest(BaseModel):
+    name: str
+
+
+@router.get("/SuggestProfileDbName/{profile_id}")
+async def suggest_profile_db_name(profile_id: str):
+    """The clean name this profile's database should have (ddp_<profile name>, _2 ... only if taken): pre-fills the rename dialog."""
+    await _require_profile(profile_id)
+    return {"db_name": await profile_db.suggest_free_name(profile_id)}
+
+
+@router.post("/RenameProfileDb/{profile_id}")
+async def rename_profile_db(profile_id: str, body: RenameProfileDbRequest):
+    """Rename the profile's PostgreSQL database in place (nothing is copied). Refused while it is being generated."""
+    try:
+        return await profiles_service.rename_profile_db(profile_id, body.name)
+    except profiles_service.DatabaseRenameError as e:
+        raise HTTPException(status_code=e.status, detail=str(e))
 
 
 @router.get("/GetProfileRuns/{profile_id}")

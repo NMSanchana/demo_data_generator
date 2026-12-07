@@ -427,6 +427,96 @@ async def drop_database(name: str) -> bool:
             await conn.close()
 
 
+class DatabaseNameError(ValueError):
+    """The wanted database name is not allowed (bad characters, too long) or is already used."""
+
+
+_SUFFIX_RE = re.compile(r"^[a-z0-9]+(?:_[a-z0-9]+)*$")
+MAX_SUFFIX = 58  # ddp_ + 58 = 62 characters, inside Postgres' 63-character limit
+
+
+def full_name_from_input(text: str | None) -> str:
+    """What the person typed -> the full database name. 'Healthcare Demo', 'healthcare_demo' and 'ddp_healthcare_demo'
+    all become ddp_healthcare_demo. Raises DatabaseNameError with a message the UI can show as it is."""
+    raw = (text or "").strip().lower()
+    if raw.startswith(NAME_PREFIX):
+        raw = raw[len(NAME_PREFIX):]
+    raw = re.sub(r"\s+", "_", raw)
+    if not raw:
+        raise DatabaseNameError("Type a name for the database.")
+    if len(raw) > MAX_SUFFIX:
+        raise DatabaseNameError(f"The name is too long: at most {MAX_SUFFIX} characters after ddp_.")
+    if not _SUFFIX_RE.match(raw):
+        raise DatabaseNameError(
+            "Use only lowercase letters, digits and single underscores (no spaces, dashes or other symbols, "
+            "and no underscore at the start or the end)."
+        )
+    return NAME_PREFIX + raw
+
+
+async def suggest_free_name(profile_id: str) -> str:
+    """The clean name this profile's database should have: ddp_<profile name>, with _2, _3 ... only if that is taken by
+    another profile or another database. The profile's own current database does not count as taken."""
+    pool = get_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT name, db_name FROM ddpa_profiles WHERE id = $1", profile_id)
+        if row is None:
+            raise LookupError(f"Profile {profile_id!r} not found")
+        base = f"{NAME_PREFIX}{slugify_name(row['name'], 50)}"
+        taken = {r["db_name"] for r in await conn.fetch(
+            "SELECT db_name FROM ddpa_profiles WHERE db_name IS NOT NULL AND id <> $1", profile_id)}
+        taken |= {r["datname"] for r in await conn.fetch("SELECT datname FROM pg_database WHERE datname LIKE 'ddp\\_%'")}
+    taken.discard(row["db_name"])
+    candidate, n = base, 1
+    while candidate in taken:
+        n += 1
+        candidate = f"{base}_{n}"
+    return candidate
+
+
+async def rename_database(old: str, new: str) -> None:
+    """ALTER DATABASE old RENAME TO new, with every connection of this app to it closed first (Postgres refuses to
+    rename a database that has sessions). Nothing is copied: the data stays exactly where it is. Raises
+    DatabaseNameError when `new` already exists, RuntimeError when the rename could not be done."""
+    _checked(old)
+    _checked(new)
+    first, second = sorted((old, new))
+    async with _lock_for(first), _lock_for(second):
+        await close_profile_pool(old)
+        _migrated.discard(old)
+        conn = await _admin_connection()
+        try:
+            if not await conn.fetchval("SELECT 1 FROM pg_database WHERE datname = $1", old):
+                raise RuntimeError(f"The database {old} does not exist on the server.")
+            if await conn.fetchval("SELECT 1 FROM pg_database WHERE datname = $1", new):
+                raise DatabaseNameError(f"A database called {new} already exists. Choose another name.")
+            last_error: Exception | None = None
+            for attempt in range(1, 4):
+                try:
+                    await conn.execute(
+                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
+                        old,
+                    )
+                except Exception as e:  # noqa: BLE001 -- not allowed to terminate: the rename below may still work
+                    logger.warning("profile_db: could not terminate sessions of %s: %s", old, e)
+                try:
+                    await conn.execute(f"ALTER DATABASE {_quote(old)} RENAME TO {_quote(new)}")
+                except Exception as e:  # noqa: BLE001 -- retried, then reported below
+                    last_error = e
+                    logger.warning("profile_db: rename %s -> %s failed (attempt %d): %s", old, new, attempt, e)
+                    await asyncio.sleep(0.5 * attempt)
+                    continue
+                if await conn.fetchval("SELECT 1 FROM pg_database WHERE datname = $1", new):
+                    _migrated.add(new)
+                    logger.info("profile_db: renamed database %s -> %s", old, new)
+                    return
+                await asyncio.sleep(0.5 * attempt)
+            reason = f"{type(last_error).__name__}: {last_error}" if last_error else "the new name did not appear"
+            raise RuntimeError(f"Could not rename {old} to {new}: {reason}")
+        finally:
+            await conn.close()
+
+
 async def list_profile_databases() -> list[str]:
     conn = await _admin_connection()
     try:

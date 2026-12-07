@@ -192,6 +192,77 @@ async def delete_profile(profile_id: str) -> bool:
     return True
 
 
+class DatabaseRenameError(Exception):
+    """The database could not be renamed right now (a generation is running, the name is taken, the server refused).
+    `status` is the HTTP status the router answers with."""
+
+    def __init__(self, message: str, status: int = 409) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+async def rename_profile_db(profile_id: str, wanted: str) -> dict:
+    """Rename the profile's PostgreSQL database for real and store the new name on the profile.
+
+    Nothing is copied: the database is renamed in place, so every screen version and row stays. Refused while a
+    generation of this profile is running, when the name is not allowed, or when another profile or database already
+    uses it. If the name cannot be saved after the rename, the rename is undone, so the profile never points at a
+    database that is not there. Returns the profile's database info (db_name, db_status ...)."""
+    from service import job_store  # local import: job_store does not need this module
+
+    existing = await get_profile(profile_id)
+    if existing is None:
+        raise DatabaseRenameError("Profile not found", 404)
+    old = existing.get("db_name")
+    if not old or existing.get("db_status") != "ready":
+        raise DatabaseRenameError("This profile has no ready database yet. Create it first, then rename it.", 409)
+    try:
+        new = profile_db.full_name_from_input(wanted)
+    except profile_db.DatabaseNameError as e:
+        raise DatabaseRenameError(str(e), 400) from e
+    if new == old:
+        return {k: existing.get(k) for k in ("id", "db_name", "db_status", "db_error", "db_created_at", "current_version")}
+    if job_store.active_job(profile_id) is not None:
+        raise DatabaseRenameError("A generation for this profile is running. Wait for it to finish or stop it, then rename.", 409)
+
+    pool = get_pool()
+    async with pool.acquire() as conn:
+        if await conn.fetchval("SELECT 1 FROM ddpa_profiles WHERE db_name = $1 AND id <> $2", new, profile_id):
+            raise DatabaseRenameError(f"Another profile already uses the database name {new}. Choose another name.", 409)
+
+    try:
+        await profile_db.rename_database(old, new)
+    except profile_db.DatabaseNameError as e:
+        raise DatabaseRenameError(str(e), 409) from e
+    except Exception as e:  # noqa: BLE001
+        logger.exception("profile_db: could not rename %s to %s for profile %s", old, new, profile_id)
+        raise DatabaseRenameError(f"The database was not renamed and still has its old name. {e}", 500) from e
+
+    try:
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute("UPDATE ddpa_profiles SET db_name = $2 WHERE id = $1", profile_id, new)
+                await audit_service.log(
+                    conn=conn, entity_type="profile", action="updated", profile_id=profile_id,
+                    entity_id=profile_id, entity_name=existing.get("name"),
+                    summary=f"Renamed the database of '{existing.get('name') or profile_id}' from {old} to {new}.",
+                    before={"db_name": old}, after={"db_name": new}, meta={"db_name": new, "previous_db_name": old},
+                )
+    except Exception as e:  # noqa: BLE001 -- keep the profile and the server in step
+        logger.exception("profile_db: renamed %s to %s but could not save it; renaming back", old, new)
+        try:
+            await profile_db.rename_database(new, old)
+        except Exception:  # noqa: BLE001
+            logger.exception("profile_db: COULD NOT RENAME %s BACK TO %s", new, old)
+            raise DatabaseRenameError(
+                f"The database is now called {new} but the profile still says {old}. Please contact the administrator.", 500
+            ) from e
+        raise DatabaseRenameError(f"The name could not be saved, so the database keeps its old name {old}. {e}", 500) from e
+
+    updated = await get_profile(profile_id) or {}
+    return {k: updated.get(k) for k in ("id", "db_name", "db_status", "db_error", "db_created_at", "current_version")}
+
+
 # ── Rules ─────────────────────────────────────────────────────────────────────
 
 async def list_rules() -> list[dict]:
