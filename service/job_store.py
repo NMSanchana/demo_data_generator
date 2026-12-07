@@ -35,6 +35,7 @@ class Job:
         self.profile_name = profile_name
         self.mode = mode
         self.cancel_requested = False
+        self.cancel_event = asyncio.Event()  # set by Stop; lets the screen being generated be given up at once
         self.created = time.monotonic()
         self.finished_at: float | None = None
         self.status = "preparing"  # preparing | running | completed | failed
@@ -68,8 +69,10 @@ class Job:
         self.screens[key].update(status="generating", started_at=round(time.monotonic() - self.created, 1), target_rows=target_rows)
 
     def request_cancel(self) -> None:
-        """Ask the run to stop. The screen being generated finishes; screens not yet started are skipped."""
+        """Ask the run to stop now. The screen being generated is given up, screens not yet started are skipped,
+        and screens that already finished are still stored."""
         self.cancel_requested = True
+        self.cancel_event.set()
 
     def add_result(self, key: int, result: dict, **screen_fields: Any) -> None:
         """Store the full result of a finished screen and update that screen's status line."""

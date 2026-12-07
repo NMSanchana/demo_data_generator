@@ -342,6 +342,31 @@ async def _plan_relationships(request: GenerateRequest, screen_contexts: list[di
 MAX_REUSED_ROWS = 1000
 
 
+_STOPPED = object()
+
+
+async def _cancellable(job: "job_store.Job", coro):
+    """Await `coro`, but give up AT ONCE when the person presses Stop (job.cancel_event): the work in progress is cancelled
+    and _STOPPED is returned. Anything else behaves like a plain await (result returned, exception raised)."""
+    task = asyncio.ensure_future(coro)
+    waiter = asyncio.ensure_future(job.cancel_event.wait())
+    try:
+        done, _ = await asyncio.wait({task, waiter}, return_when=asyncio.FIRST_COMPLETED)
+    except asyncio.CancelledError:
+        task.cancel()
+        waiter.cancel()
+        raise
+    if task in done:
+        waiter.cancel()
+        return task.result()
+    task.cancel()
+    try:
+        await task
+    except BaseException:  # noqa: BLE001 - the cancelled work ends with CancelledError; nothing else matters now
+        pass
+    return _STOPPED
+
+
 class JobFailed(Exception):
     """The run cannot continue; the message is shown on the page."""
 
@@ -599,7 +624,10 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
         if not ctx["ok"]:
             continue  # already shown as failed above
         if job.cancel_requested:
-            not_started = [c for c in screen_contexts if c["ok"] and c["_key"] not in results_by_key]
+            not_started = [
+                c for c in screen_contexts
+                if c["ok"] and c["_key"] not in results_by_key and job.screens[c["_key"]]["status"] != "stopped"
+            ]
             for c in not_started:
                 job.update_screen(c["_key"], status="stopped", message="Stopped before this screen started.")
             log.warning(f"Stopped on request: {len(not_started)} screen(s) were not started.")
@@ -679,11 +707,18 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
         }
 
         try:
-            final_state = await generator_graph.ainvoke(initial_state)
+            final_state = await _cancellable(job, generator_graph.ainvoke(initial_state))
         except Exception as e:
             logger.exception("Generation pipeline crashed for feature=%r (%s/%s)", feat.id, ctx["module"], ctx["screen_name"])
             log.error(f"Generation failed: {plain_error(e)}", sname)
             finish(key, _error_result(ctx, plain_error(e)), "failed")
+            continue
+
+        if final_state is _STOPPED:
+            # Stop was pressed while this screen was being generated: it is dropped, and the next pass of the loop
+            # marks the screens that never started as stopped and leaves the loop (finished screens are still stored).
+            job.update_screen(key, status="stopped", message="Stopped while this screen was being generated.")
+            log.warning("Stopped: this screen was dropped.", sname)
             continue
 
         if final_state.get("generation_error"):
@@ -828,6 +863,12 @@ async def _run_job(job: job_store.Job, request: GenerateRequest) -> None:
     """Background wrapper: whatever happens, the job ends as completed or failed (the page is polling for that)."""
     try:
         await _generate_job(job, request)
+    except asyncio.CancelledError:
+        # Stop pressed while the run was still preparing (before the first screen): nothing was generated yet.
+        if not job.cancel_requested:
+            raise
+        job.log.warning("Stopped before any screen was generated.")
+        job.fail("Stopped before any screen was generated, so nothing was stored.")
     except JobFailed as e:
         job.log.error(str(e))
         job.fail(str(e))
@@ -866,13 +907,16 @@ async def generate_active(profile_id: str | None = None):
 
 @app.post("/generate/{job_id}/cancel", response_model=JobStatusResponse)
 async def generate_cancel(job_id: str):
-    """Stops a run after the screen being generated: screens not yet started are skipped, finished ones are still stored."""
+    """Stops a run right away: the screen being generated is dropped, screens not yet started are skipped and screens that
+    already finished are still stored. A run that is still preparing is cancelled outright (nothing to store yet)."""
     job = job_store.get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="This run is no longer available (the backend may have restarted).")
     if not job.finished and not job.cancel_requested:
         job.request_cancel()
-        job.log.warning("Stop requested: the screen being generated will finish, the others are skipped.")
+        job.log.warning("Stop requested: stopping now. Screens already finished are kept.")
+        if job.status == "preparing" and job.task is not None and not job.task.done():
+            job.task.cancel()
     return JobStatusResponse(**job.snapshot())
 
 
