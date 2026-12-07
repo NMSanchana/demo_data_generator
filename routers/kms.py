@@ -1,6 +1,6 @@
 from fastapi import APIRouter, HTTPException
 
-from service import kms_catalog
+from service import kms_catalog, kms_screen_detail
 
 router = APIRouter(prefix="/kms", tags=["kms"])
 
@@ -66,3 +66,23 @@ async def kms_screens_with_fields():
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"KMS unavailable: {e}")
     return {"count": len(counts), "screens": counts}
+
+
+@router.get("/screens/{screen_id}/detail", summary="Everything KMS holds for ONE screen (fields, sections, endpoints, relationships, guides)")
+async def kms_screen_detail_route(screen_id: str, refresh: bool = False):
+    """Read when a screen is opened. Aliases of the screen are included. 404 if the screen is not in KMS."""
+    try:
+        detail = await kms_screen_detail.get_screen_detail(screen_id, force=refresh)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"KMS unavailable: {e}")
+    if detail is None:
+        raise HTTPException(status_code=404, detail=f"'{screen_id}' is not a screen in KMS")
+    return detail
+
+
+@router.get("/modules/{module}/overview", summary="Module statistics, brochure and capabilities from KMS")
+async def kms_module_overview(module: str, refresh: bool = False):
+    try:
+        return await kms_screen_detail.get_module_overview(module, force=refresh)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"KMS unavailable: {e}")
