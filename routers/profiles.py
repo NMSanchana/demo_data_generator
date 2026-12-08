@@ -7,7 +7,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import Response
 from pydantic import BaseModel
 from models import PlanPreviewRequest, PlanPreviewResponse
-from service import export_service, plan_preview, profile_dbs_service, profiles_service, profile_db, run_store
+from service import export_service, profile_compare, plan_preview, profile_dbs_service, profiles_service, profile_db, run_store
 
 router = APIRouter(prefix="/api/v1/store", tags=["profiles"])
 
@@ -234,6 +234,16 @@ async def get_screen_version_bundle(profile_id: str, screen_version_id: int, for
         raise HTTPException(status_code=404, detail="Version not found")
     entry = bundle["screens"][0]
     return _bundle_response(bundle, f"{_slug(profile_id, 'profile')}-{_slug(entry['screen'], 'screen')}-v{entry['version_no']}", format)
+
+
+@router.get("/CompareProfiles")
+async def compare_profiles(screen_id: str | None = Query(None), module: str | None = Query(None), profiles: str | None = Query(None)):
+    ids = [p for p in (profiles or "").split(",") if p.strip()] or None
+    if screen_id and screen_id.strip():
+        return await profile_compare.compare_screen(screen_id.strip(), ids)
+    if module and module.strip():
+        return await profile_compare.compare_module(module.strip(), ids)
+    raise HTTPException(status_code=400, detail="Give either screen_id or module")
 
 
 MAX_ROWS_PER_CALL = 5000
