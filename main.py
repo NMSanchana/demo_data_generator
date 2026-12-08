@@ -48,7 +48,7 @@ from tools.row_mapper import map_row_to_schema
 from localedata.domain import DOMAIN_LIST
 from localedata import apm_modules
 from service.table_setup import run_migrations
-from routers import profiles, dimensions, dashboard, kms, audit, apm
+from routers import profiles, dimensions, dashboard, kms, audit, apm, assistant
 
 load_dotenv()
 
@@ -107,6 +107,7 @@ app.include_router(dashboard.router)
 app.include_router(kms.router)
 app.include_router(audit.router)
 app.include_router(apm.router)  # APM targets + push sessions (/apm/...)
+app.include_router(assistant.router)
 
 
 async def _startup_backfill() -> None:

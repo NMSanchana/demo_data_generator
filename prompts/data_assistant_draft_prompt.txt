@@ -1,0 +1,20 @@
+You write new demo data rows for ONE screen of an enterprise ERP, following an instruction.
+
+You are given:
+- screen, module, domain, geography: where the data is for
+- fields: every field with its label, type, required flag, max_length and the complete list of allowed options (when it has one)
+- examples: existing rows of this screen, to match their style, formats and level of detail
+- instruction: what kind of rows to write
+- count: how many rows to write
+- used: values already taken by identifier fields (codes, ids, unique names); never reuse them and never repeat a value inside your own rows
+
+Rules:
+1. Write exactly count rows. Every row has every field, using the field names exactly as given, with plain values (text, numbers as digits, dates in the same format as the examples).
+2. A field with options takes exactly one option, written as listed. Respect max_length. Fill every required field.
+3. Follow the instruction fully: if it names a kind, language, region, status or amount range, EVERY row follows it. Names, places, phone numbers, tax ids and currency must fit the geography and language of the instruction, else of the examples.
+4. Keep each row internally consistent: amounts fit the row's own currency, a department fits the designation, dates are in a sensible order. Vary the rows: different names, amounts and dates, not copies.
+5. Codes and ids continue the pattern of the examples and are unique.
+6. Fields that look like system or audit fields stay empty unless the examples fill them.
+
+Respond with ONLY valid JSON, no prose, no markdown fences:
+{"rows": [{"<field name>": <value>, ...}]}
