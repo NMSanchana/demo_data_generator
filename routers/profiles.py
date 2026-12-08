@@ -7,7 +7,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import Response
 from pydantic import BaseModel
 from models import PlanPreviewRequest, PlanPreviewResponse
-from service import plan_preview, profile_dbs_service, profiles_service, profile_db, run_store
+from service import export_service, plan_preview, profile_dbs_service, profiles_service, profile_db, run_store
 
 router = APIRouter(prefix="/api/v1/store", tags=["profiles"])
 
@@ -16,14 +16,17 @@ def _slug(text: str, fallback: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", text or "").strip("_") or fallback
 
 
-def _bundle_response(bundle: dict, filename: str) -> Response:
-    """A bundle as a downloadable JSON file with its SHA-256 in a header."""
-    body = json.dumps(jsonable_encoder(bundle), ensure_ascii=False, indent=2).encode("utf-8")
+def _bundle_response(bundle: dict, base_name: str, fmt: str | None = None) -> Response:
+    try:
+        kind = export_service.normalise_format(fmt)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    body, media_type, ext = export_service.render(jsonable_encoder(bundle), kind)
     return Response(
         content=body,
-        media_type="application/json",
+        media_type=media_type,
         headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Disposition": f'attachment; filename="{base_name}.{ext}"',
             "X-Bundle-SHA256": hashlib.sha256(body).hexdigest(),
             "Access-Control-Expose-Headers": "Content-Disposition, X-Bundle-SHA256",
         },
@@ -108,12 +111,12 @@ async def get_profile_runs(profile_id: str):
 
 
 @router.get("/GetRunBundle/{profile_id}/{run_id}")
-async def get_run_bundle(profile_id: str, run_id: int):
-    """Download what ONE generation event stored (the screens it touched and the rows it added) as a JSON file."""
+async def get_run_bundle(profile_id: str, run_id: int, format: str = Query("json")):
+    """Download what ONE generation event stored (the screens it touched and the rows it added) as a JSON, Excel, PDF or CSV file."""
     bundle = await run_store.get_bundle(profile_id, run_id)
     if bundle is None:
         raise HTTPException(status_code=404, detail="Generation not found")
-    return _bundle_response(bundle, f"{_slug(profile_id, 'profile')}-run{bundle['version']['version_no']}.json")
+    return _bundle_response(bundle, f"{_slug(profile_id, 'profile')}-run{bundle['version']['version_no']}", format)
 
 
 # ── the profile page: what data a profile has ────────────────────────────────
@@ -213,24 +216,24 @@ async def clear_profile_data(body: dict):
 
 
 @router.get("/GetCurrentBundle/{profile_id}")
-async def get_current_bundle(profile_id: str):
-    """Download the profile's current data (the current version of every screen, all rows) as a JSON file."""
+async def get_current_bundle(profile_id: str, format: str = Query("json")):
+    """Download the profile's current data (the current version of every screen, all rows) as a JSON, Excel, PDF or CSV file."""
     await _require_profile(profile_id)
     bundle = await run_store.get_current_bundle(profile_id)
     if bundle is None:
         raise HTTPException(status_code=404, detail="This profile has no database yet")
-    return _bundle_response(bundle, f"{_slug(profile_id, 'profile')}-current.json")
+    return _bundle_response(bundle, f"{_slug(profile_id, 'profile')}-current", format)
 
 
 @router.get("/GetScreenVersionBundle/{profile_id}/{screen_version_id}")
-async def get_screen_version_bundle(profile_id: str, screen_version_id: int):
-    """Download one version of one screen (all its rows) as a JSON file."""
+async def get_screen_version_bundle(profile_id: str, screen_version_id: int, format: str = Query("json")):
+    """Download one version of one screen (all its rows) as a JSON, Excel, PDF or CSV file."""
     await _require_profile(profile_id)
     bundle = await run_store.get_screen_version_bundle(profile_id, screen_version_id)
     if bundle is None:
         raise HTTPException(status_code=404, detail="Version not found")
     entry = bundle["screens"][0]
-    return _bundle_response(bundle, f"{_slug(profile_id, 'profile')}-{_slug(entry['screen'], 'screen')}-v{entry['version_no']}.json")
+    return _bundle_response(bundle, f"{_slug(profile_id, 'profile')}-{_slug(entry['screen'], 'screen')}-v{entry['version_no']}", format)
 
 
 MAX_ROWS_PER_CALL = 5000
