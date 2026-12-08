@@ -7,7 +7,7 @@ sends that id (X-Apm-Session) with every /save-row, and the server attaches the 
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel
 
-from service import apm_auth, apm_targets
+from service import apm_auth, apm_readiness, apm_targets
 
 router = APIRouter(prefix="/apm", tags=["apm"])
 
@@ -30,6 +30,13 @@ class ConnectBody(BaseModel):
 
 class DisconnectBody(BaseModel):
     session_id: str = ""
+
+
+class ReadinessCheckBody(BaseModel):
+    module: str | None = None
+    screen_id: str | None = None
+    force: bool = False
+    only_unchecked: bool = False
 
 
 @router.get("/targets", summary="Every saved APM target (no passwords are ever stored)")
@@ -111,3 +118,13 @@ async def session_status(x_apm_session: str | None = Header(default=None)) -> di
     if session is None:
         return {"active": False}
     return {"active": True, "session": apm_auth.summary(session)}
+
+
+@router.get("/readiness", summary="Which screens can be pushed to APM (a Save endpoint was found) and which cannot, with the reason")
+async def readiness(module: str | None = None) -> dict:
+    return await apm_readiness.list_readiness(module or None)
+
+
+@router.post("/readiness/check", summary="Check screens against APM in the background (one screen, one module or all). Returns at once")
+async def readiness_check(body: ReadinessCheckBody) -> dict:
+    return await apm_readiness.start_check(body.module or None, body.screen_id or None, body.force, body.only_unchecked)
