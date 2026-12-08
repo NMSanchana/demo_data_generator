@@ -73,30 +73,6 @@ def iter_save_operations(spec: dict):
         yield path, operation_id, entity, schema_name
 
 
-def resolve_save_endpoint(spec: dict, screen_query: "str | list[str]") -> ResolvedEndpoint | None:
-    """screen_query may be one string or several alternates (e.g. the KMS display name AND the
-    screen id's tail); an endpoint scores as its best match against any of them."""
-    queries = [_normalize(q) for q in ([screen_query] if isinstance(screen_query, str) else screen_query) if q]
-    scored = []
-    for path, operation_id, entity, schema_name in iter_save_operations(spec):
-        if not schema_name:
-            continue
-        score = max((_similarity(_normalize(entity), q) for q in queries), default=0.0)
-        scored.append((score, path, operation_id, entity, schema_name))
-
-    if not scored:
-        return None
-    scored.sort(key=lambda t: t[0], reverse=True)
-    best_score, path, operation_id, entity, schema_name = scored[0]
-    if best_score < ENDPOINT_MIN_CONFIDENCE:
-        return None
-
-    return ResolvedEndpoint(
-        entity=entity, path=path, operation_id=operation_id,
-        schema_name=schema_name, confidence=round(best_score, 3),
-    )
-
-
 _CONSTRAINT_KEYS = ("maxLength", "minLength", "pattern", "minimum", "maximum")
 
 

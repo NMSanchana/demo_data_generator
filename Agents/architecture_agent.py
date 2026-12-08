@@ -85,39 +85,6 @@ async def _llm_resolve_screen(tree: list[str], module: str, screen: str) -> fuzz
     )
 
 
-async def _llm_resolve_module_screens(tree: list[str], module: str) -> list[fuzzy.ResolvedSource]:
-    filtered_tree = fuzzy.filter_tree_by_module(tree, module)
-    user_message = (
-        f"scope: module\nmodule: {module}\n\n"
-        f"repo file paths:\n" + "\n".join(filtered_tree)
-    )
-    result = await _ask_llm(user_message)
-    if "error" in result or not isinstance(result.get("screens"), list) or not result["screens"]:
-        return []
-
-    dirs_to_files = fuzzy._group_by_dir(tree)
-    resolved_list: list[fuzzy.ResolvedSource] = []
-    for item in result["screens"]:
-        resolved = None
-        if "dir" in item:
-            resolved = fuzzy.source_from_agent_result(dirs_to_files, item)
-        elif "path" in item and "/" in item["path"]:
-            directory, filename = item["path"].rsplit("/", 1)
-            files = dirs_to_files.get(directory)
-            if files is not None and filename in files:
-                confidence = item.get("confidence", 0.6)
-                resolved = fuzzy.ResolvedSource(
-                    dir=directory, files=files, confidence=round(float(confidence), 3),
-                    ambiguous=bool(item.get("ambiguous", False)), resolved_by="agent",
-                )
-        if resolved is None:
-            return []
-        resolved_list.append(resolved)
-
-    resolved_list.sort(key=lambda r: r.dir)
-    return resolved_list
-
-
 async def fetch_component_html(path: str) -> str | None:
     service = get_gitlab_service()
     content = service.fetch_file(path)
@@ -172,45 +139,3 @@ async def resolve_screen(module: str, screen: str) -> dict:
         "ambiguous": resolved.ambiguous,
         "resolved_by": resolved.resolved_by,
     }
-
-
-async def resolve_module_screens(module: str) -> list[dict]:
-    """
-    Resolve every real screen folder under a module (blank Screen ->
-    full-module generation). Returns a list of per-screen dicts in the
-    same shape as resolve_screen() (screen_name is derived from the
-    folder name).
-    """
-    service = get_gitlab_service()
-    tree = service.get_repo_tree()
-
-    resolved_list = fuzzy.resolve_source_module_screens(tree, module)
-    if not resolved_list:
-        resolved_list = await _llm_resolve_module_screens(tree, module)
-
-    if not resolved_list:
-        return []
-
-    results: list[dict] = []
-    for resolved in resolved_list:
-        screen_name = resolved.dir.rsplit("/", 1)[-1]
-        html_path = _pick_html_path(resolved.files, resolved.dir)
-        if html_path is None:
-            results.append({"ok": False, "screen_name": screen_name, "error": f"Resolved folder '{resolved.dir}' contains no HTML file."})
-            continue
-        html = await fetch_component_html(html_path)
-        if html is None:
-            results.append({"ok": False, "screen_name": screen_name, "error": f"File not found in repo: {html_path}"})
-            continue
-        results.append({
-            "ok": True,
-            "screen_name": screen_name,
-            "dir": resolved.dir,
-            "path": html_path,
-            "component_html": html,
-            "confidence": resolved.confidence,
-            "ambiguous": resolved.ambiguous,
-            "resolved_by": resolved.resolved_by,
-        })
-
-    return results

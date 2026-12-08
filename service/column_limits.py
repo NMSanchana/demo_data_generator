@@ -305,15 +305,3 @@ _HINTS = [
     (re.compile(r"arithmetic overflow|numeric to data type", re.I),
      lambda m: "A number is too large, or has too many decimals, for its column."),
 ]
-
-
-def hints_for(errors: list[str]) -> list[str]:
-    out: list[str] = []
-    for e in errors:
-        for pattern, make in _HINTS:
-            m = pattern.search(e)
-            if m:
-                h = make(m)
-                if h not in out:
-                    out.append(h)
-    return out

@@ -1,4 +1,3 @@
-import hashlib
 import logging
 import re
 from difflib import SequenceMatcher
@@ -23,13 +22,6 @@ def _best_label_match(value: str, labels: list[str]) -> int | None:
     return best_index if best_score >= 0.3 else None
 
 
-def _stable_index_for_text(value: str, modulus: int) -> int:
-    """Deterministic pseudo-random index derived from text. Same text
-    always maps to the same index, within [0, modulus)."""
-    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
-    return int(digest, 16) % modulus
-
-
 class InvalidOption(ValueError):
     """The row holds something that is not one of the field's real options."""
 
@@ -37,7 +29,6 @@ class InvalidOption(ValueError):
 def _coerce_value(field_name: str, value, field_schema: dict, codes: dict | None = None):
     field_schema = field_schema or {}
     field_type = field_schema.get("type")
-    field_format = field_schema.get("format")
 
     # A closed list from PIE (DomainType: Production 0, Quality 1, Maintenance 2, General 3). What the screen shows is what is
     # pushed: the label is turned into ITS code, a code already in the row is kept, and anything else is refused. It is never

@@ -23,7 +23,6 @@ Environment (all optional):
 import logging
 import os
 import re
-from typing import Any
 
 logger = logging.getLogger(__name__)
 

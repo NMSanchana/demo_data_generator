@@ -374,12 +374,6 @@ def plan_volume(fields: list[dict], parent_values: dict[str, list] | None, reque
     )
 
 
-def planned_row_count(fields: list[dict], parent_values: dict[str, list] | None, requested: int | None, exclude: list[dict] | None = None,
-                      seed_count: int = 0, existing_total: int = 0, volume_mode: str = "at_least", case_floor: int = 0) -> int:
-    """How many rows the screen will have (see plan_volume for the reason)."""
-    return plan_volume(fields, parent_values, requested, exclude, seed_count, existing_total, volume_mode, case_floor)["rows"]
-
-
 def plan_assignments(
     fields: list[dict],
     parent_values: dict[str, list] | None,

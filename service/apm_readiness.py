@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import time
 from datetime import datetime
 
@@ -12,6 +13,9 @@ logger = logging.getLogger(__name__)
 
 CHECK_CONCURRENCY = 6
 REASON_MAX = 400
+
+_UNREACHABLE = re.compile(r"no reachable schema|Could not fetch APM schema|could not be completed", re.I)
+_UNREACHABLE_COUNT = re.compile(r"\((\d+) module\(s\) had no reachable schema\)")
 
 _TABLE_READY = False
 _jobs: dict[str, dict] = {}
@@ -43,6 +47,7 @@ async def _ensure_table() -> None:
             )
             """
         )
+        await conn.execute("ALTER TABLE ddpa_apm_readiness ADD COLUMN IF NOT EXISTS outcome TEXT")
     _TABLE_READY = True
 
 
@@ -73,12 +78,28 @@ async def _stored(module: str | None) -> dict[str, dict]:
     return {str(r["screen_id"]).upper(): dict(r) for r in rows}
 
 
+def _classify(result: dict) -> tuple[str, str]:
+    """(outcome, reason). outcome: ready | not_ready | unknown. Unknown = APM could not be reached for some or all modules, so
+    "no Save endpoint" cannot be concluded."""
+    if result.get("ok"):
+        return "ready", ""
+    error = str(result.get("error") or "No Save endpoint was found for this screen.")
+    if not _UNREACHABLE.search(error):
+        return "not_ready", error[:REASON_MAX]
+    m = _UNREACHABLE_COUNT.search(error)
+    if m:
+        reason = f"APM could not be reached for {m.group(1)} module(s), so this screen may still be ready. Check it again when APM is back."
+    else:
+        reason = f"APM could not be reached, so this screen could not be checked. Check it again when APM is back. ({error[:200]})"
+    return "unknown", reason[:REASON_MAX]
+
+
 async def _save(entry: dict, result: dict, field_count: int) -> dict:
-    ready = bool(result.get("ok"))
-    reason = "" if ready else str(result.get("error") or "No Save endpoint was found for this screen.")[:REASON_MAX]
+    outcome, reason = _classify(result)
+    ready = outcome == "ready"
     row = {
         "screen_id": entry["screen_id"].upper(), "module": entry["module"], "screen_name": entry["screen_name"], "ready": ready,
-        "reason": reason, "apm_module": result.get("module"), "endpoint": result.get("endpoint_path"),
+        "outcome": outcome, "reason": reason, "apm_module": result.get("module"), "endpoint": result.get("endpoint_path"),
         "schema_name": result.get("schema_name"), "field_count": field_count, "checked_at": datetime.utcnow(),
     }
     try:
@@ -86,13 +107,13 @@ async def _save(entry: dict, result: dict, field_count: int) -> dict:
         async with get_pool().acquire() as conn:
             await conn.execute(
                 """
-                INSERT INTO ddpa_apm_readiness (screen_id, module, screen_name, ready, reason, apm_module, endpoint, schema_name, field_count, checked_at)
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW())
+                INSERT INTO ddpa_apm_readiness (screen_id, module, screen_name, ready, outcome, reason, apm_module, endpoint, schema_name, field_count, checked_at)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NOW())
                 ON CONFLICT (screen_id) DO UPDATE SET module = EXCLUDED.module, screen_name = EXCLUDED.screen_name, ready = EXCLUDED.ready,
-                    reason = EXCLUDED.reason, apm_module = EXCLUDED.apm_module, endpoint = EXCLUDED.endpoint,
+                    outcome = EXCLUDED.outcome, reason = EXCLUDED.reason, apm_module = EXCLUDED.apm_module, endpoint = EXCLUDED.endpoint,
                     schema_name = EXCLUDED.schema_name, field_count = EXCLUDED.field_count, checked_at = NOW()
                 """,
-                row["screen_id"], row["module"], row["screen_name"], ready, reason, row["apm_module"], row["endpoint"],
+                row["screen_id"], row["module"], row["screen_name"], ready, outcome, reason, row["apm_module"], row["endpoint"],
                 row["schema_name"], field_count,
             )
     except Exception:  # noqa: BLE001
@@ -125,6 +146,8 @@ def _iso(v) -> str | None:
 def _status(stored: dict | None) -> str:
     if not stored:
         return "unchecked"
+    if stored.get("outcome") == "unknown":
+        return "unknown"
     return "ready" if stored["ready"] else "not_ready"
 
 
@@ -144,9 +167,9 @@ async def list_readiness(module: str | None = None) -> dict:
 
     per_module: dict[str, dict] = {}
     for it in items:
-        m = per_module.setdefault(it["module"], {"module": it["module"], "total": 0, "ready": 0, "notReady": 0, "unchecked": 0})
+        m = per_module.setdefault(it["module"], {"module": it["module"], "total": 0, "ready": 0, "notReady": 0, "unknown": 0, "unchecked": 0})
         m["total"] += 1
-        m[{"ready": "ready", "not_ready": "notReady", "unchecked": "unchecked"}[it["status"]]] += 1
+        m[{"ready": "ready", "not_ready": "notReady", "unknown": "unknown", "unchecked": "unchecked"}[it["status"]]] += 1
 
     job = _jobs.get((module or _ALL).upper())
     return {
@@ -158,6 +181,7 @@ async def list_readiness(module: str | None = None) -> dict:
             "total": len(items),
             "ready": sum(1 for i in items if i["status"] == "ready"),
             "notReady": sum(1 for i in items if i["status"] == "not_ready"),
+            "unknown": sum(1 for i in items if i["status"] == "unknown"),
             "unchecked": sum(1 for i in items if i["status"] == "unchecked"),
         },
         "checking": {"running": bool(job and job["running"]), "done": job["done"] if job else 0, "total": job["total"] if job else 0,
@@ -198,7 +222,7 @@ async def start_check(module: str | None, screen_id: str | None, force: bool, on
         key = (module or _ALL).upper()
     if only_unchecked:
         have = await _stored(module)
-        entries = [e for e in entries if e["screen_id"].upper() not in have]
+        entries = [e for e in entries if e["screen_id"].upper() not in have or have[e["screen_id"].upper()].get("outcome") == "unknown"]
     if not entries:
         return {"started": False, "reason": "Nothing to check."}
     if _jobs.get(key, {}).get("running"):

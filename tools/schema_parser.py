@@ -229,8 +229,3 @@ def classify_fields(infos: list) -> list[dict]:
         name = it["name"]
         fields.append(_record(name, _classify_with_meta(name, it), bool(it.get("required")), _meta_extra(it)))
     return fields
-
-
-def classify_fields_from_names(field_names: list[str]) -> list[dict]:
-    """Backward-compatible wrapper: a plain list of field name strings."""
-    return classify_fields(list(field_names))
