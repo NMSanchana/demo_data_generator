@@ -21,15 +21,23 @@ def dedup_identifiers(
     rows: list[dict],
     fields: list[dict],
     existing_values: dict[str, list[str]] | None = None,
+    skip_fields: set[str] | None = None,
 ) -> list[dict]:
     """Make every identifier (unique key) value unique: within the new rows AND against every value already used
     (existing_values = {field name: [values already used]}, which is the history of earlier generations and pushes).
 
     A value that is already taken is renumbered in code, continuing the pattern it already follows:
     HLTH-001 with HLTH-001..HLTH-010 taken becomes HLTH-011 (same prefix, same zero padding). A value with no number in
-    it gets "-2", "-3" ... appended instead. The first row to use a free value keeps it; only the duplicates change."""
+    it gets "-2", "-3" ... appended instead. The first row to use a free value keeps it; only the duplicates change.
+
+    skip_fields are left exactly as they are: fields that carry the records of the connected universe (EmployeeCode on a
+    leave request repeats on purpose, and the code of an employee master row must stay the employee's own code)."""
     # identifiers, and fields learned to be unique keys from APM's own errors (marked "unique", e.g. UOMName)
-    identifier_field_names = [f["field_name"] for f in fields if f.get("kind") == "identifier" or f.get("unique")]
+    skip_fields = set(skip_fields or [])
+    identifier_field_names = [
+        f["field_name"] for f in fields
+        if (f.get("kind") == "identifier" or f.get("unique")) and f["field_name"] not in skip_fields
+    ]
     code_like = {f["field_name"] for f in fields if f.get("kind") == "identifier"}
     if not identifier_field_names:
         return rows

@@ -156,6 +156,13 @@ class ScreenResult(BaseModel):
     option_notes:           list[str] = Field(
         default_factory=list, description="Plain-language notes on dropdown options: rows raised to cover every combination, per-field coverage (e.g. 'Nature 6/6'), anything not covered"
     )
+    linked_entities:        list[dict] = Field(
+        default_factory=list,
+        description="The shared entities (employee, customer, branch ...) this screen's fields are linked to: [{type, label, role (master | linked | reference), fields, records}]",
+    )
+    consistency_notes:      list[str] = Field(
+        default_factory=list, description="Values that were corrected so the same entity or code shows the same name as on the other screens"
+    )
     reused:                 bool = Field(False, description="True when this screen was not generated: its rows were already in the profile database and were reused")
     reused_from_version:    int | None = Field(None, description="The version of this screen the reused rows came from")
 

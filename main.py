@@ -28,6 +28,7 @@ from service.apm_client import execute_save
 from service.apm_session import login_warnings
 from service import apm_auth, apm_targets
 from service import feature_resolver, relationship_planner, option_plan, volume_planner
+from service import consistency_check, entity_assign, entity_registry
 from service.postgres_client import init_pool, close_pool
 from service import profile_db, run_store, kms_catalog, job_store, stats_service, key_history, column_limits, unique_fields
 from service import apm_errors, field_types, learned_values
@@ -605,6 +606,30 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
             else:
                 log.warning(f"Module {module}: could not agree shared values for its dropdown fields; each screen picks its own.")
 
+    # Phase 2b: the connected universe. One set of named entities (employees, customers, branches, departments, items ...) for
+    # the whole profile, so the same name is the same entity on every screen, in this run and in later ones. It is only built
+    # for the kinds the selected screens refer to; the checker then keeps every screen in line with it as it is generated.
+    checker = consistency_check.Checker()
+    universe = None
+    ok_screens = [c for c in screen_contexts if c["ok"]]
+    try:
+        universe = await entity_registry.prepare_universe(
+            request.profile.id,
+            [(c["screen_name"], c["fields"]) for c in ok_screens],
+            domain=domain_value, subdomain=subdomain_value, geography=raw_geography,
+            dimensions=[d.model_dump() for d in request.dimensions],
+            dimension_brief=dimension_brief,
+            has_stored_data=bool(rel["stored"]),
+            log=log,
+        )
+    except Exception:  # noqa: BLE001 -- the run goes on without the universe
+        logger.exception("generate: could not prepare the connected universe")
+        log.warning("The connected universe could not be prepared; names that appear on several screens may not match.")
+    if universe is not None:
+        checker.seed_universe({t: universe.pool(t, full=True) for t in universe.records})
+    for sid, data in sources.items():          # parent screens already stored: later screens must agree with their names
+        checker.observe(data.get("name") or sid, data.get("fields") or [], data.get("rows") or [])
+
     # Phase 3: per-screen row generation. geography starts as the raw
     # typed text; the first screen to run resolves it to a real place and
     # every screen after that (across every feature in this run, not just
@@ -671,6 +696,43 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
             volume_mode=request.volume_mode, case_floor=vol_hint.get("case_floor", 0), case_text=vol_hint.get("case_text", ""),
         )
         planned_rows = vol["rows"]
+
+        # Connected universe: which fields of this screen refer to a shared entity, and which record each row carries.
+        entity_state: dict = {}
+        bindings: list[dict] = []
+        e_master = None
+        if universe is not None:
+            try:
+                e_master = relationship_planner.entity_master(sname, ctx["fields"])
+                bindings = relationship_planner.entity_bindings(
+                    ctx["fields"], sname, skip=set(parent_values) | set(self_parents), master=e_master,
+                )
+                if bindings:
+                    own_key = next((g["key_field"] for g in bindings if g["type"] == e_master and not g.get("ref") and g.get("key_field")), None)
+                    used_keys: list = []
+                    if e_master and own_key and request.profile.mode == "add":
+                        # the master records this profile already stores for the screen: "add rows" continues with the others
+                        stored_keys = await run_store.used_identifier_values(request.profile.id, profile_db.screen_key(ctx.get("screen_id"), sname), [own_key])
+                        used_keys = list(stored_keys.get(own_key, []))
+                    if e_master:
+                        await universe.ensure(e_master, planned_rows + len(used_keys))
+                    entity_fields = sorted({
+                        f for g in bindings
+                        for f in [g.get("key_field"), g.get("name_field"), *g["attr_fields"], *g["rel_key_fields"]] if f
+                    })
+                    for f in entity_fields:    # these values come from the universe, not from the used-keys history
+                        (existing.get("existing_values") or {}).pop(f, None)
+                    entity_state = {
+                        "entity_bindings": bindings,
+                        "entity_pool": universe.pools_for(bindings, e_master),
+                        "entity_master": {"type": e_master, "skip_keys": used_keys} if e_master else None,
+                        "entity_fields": entity_fields,
+                    }
+            except Exception:  # noqa: BLE001
+                logger.exception("generate: could not link %s to the connected universe", sname)
+                log.warning("This screen could not be linked to the connected universe; its names may not match other screens.", sname)
+                entity_state, bindings = {}, []
+
         job.start_screen(key, planned_rows)
         for n in notes:
             log.info(n, sname)
@@ -711,6 +773,7 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
             "parent_values": parent_values,
             "self_parent_fields": self_parents,
             "seed_rows": seed_rows or [],
+            **entity_state,
             **{k: v for k, v in existing.items() if k != "history_identifier_count"},
         }
 
@@ -741,6 +804,13 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
             geography_resolved_yet = True
 
         rows = final_state.get("generated_rows") or []
+        # Connected universe: every entity field carries exactly the record assigned to its row (the model was told so;
+        # this makes sure of it), then the row is checked against the other screens.
+        entity_assignments = final_state.get("entity_assignments") or []
+        if rows and entity_assignments:
+            forced = entity_assign.apply(rows, entity_assignments)
+            if forced:
+                log.info(f"{forced} value(s) were set to the connected entity record of their row.", sname)
         # A closed-list field (DomainType) shows a REAL option, never a dropdown prompt such as "Select Type", an empty cell or
         # a stray number: what is shown here is exactly what is pushed (the code is found from the label at push time).
         if rows:
@@ -775,6 +845,20 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
                 log.warning(n, sname)
             if len(fitted_notes) > 5:
                 log.warning(f"{len(fitted_notes) - 5} more value(s) were shortened to fit their size limits.", sname)
+        consistency_notes: list[str] = []
+        linked_entities: list[dict] = []
+        if rows:
+            try:
+                consistency_notes = checker.check_screen(sname, ctx["fields"], rows, bindings, entity_state.get("entity_pool") or {})
+                for n in consistency_notes:
+                    log.warning(n, sname)
+                if bindings and entity_assignments:
+                    linked_entities = entity_assign.describe(bindings, entity_assignments, e_master)
+                    log.info("Linked to the connected universe: " + "; ".join(
+                        f"{e['label']} ({', '.join(e['fields'])})" + (" [master]" if e["role"] == "master" else "") for e in linked_entities
+                    ) + ".", sname)
+            except Exception:  # noqa: BLE001
+                logger.exception("generate: consistency check of %s failed", sname)
         batches = final_state.get("generation_batches") or []
         took = round(time.monotonic() - screen_started, 1)
         option_notes = list(final_state.get("option_notes") or [])
@@ -816,7 +900,13 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
             auto_added_for=ctx.get("auto_added_for") or [],
             relationship_notes=notes,
             option_notes=option_notes,
+            linked_entities=linked_entities,
+            consistency_notes=consistency_notes,
         ), "done", took)
+
+    summary_line = checker.totals()
+    if summary_line:
+        log.warning(summary_line)
 
     # Store this run in the profile's own database: a new version of each generated screen, or (mode "add") the new
     # rows added to each screen's current version. Best effort: never fails the request.

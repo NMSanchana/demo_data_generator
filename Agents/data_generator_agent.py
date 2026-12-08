@@ -7,6 +7,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from Agents.llm import get_client, get_model
+from service import entity_assign
 
 load_dotenv()
 
@@ -271,6 +272,18 @@ def _build_user_message(state: dict) -> str:
         )
         parts.append(json.dumps([{"row": k + 1, "values": a} for k, a in enumerate(assigned)], default=str))
 
+    entities = state.get("assigned_entities") or []
+    if any(entities):
+        parts.append("")
+        parts.append(
+            "assigned_entities (these fields refer to the SAME real entities on every screen of the demo: one connected "
+            "universe of employees, customers, branches and so on. Row k of THIS reply MUST carry exactly the listed values "
+            "in the listed fields, written exactly as given, so the same code always goes with the same name, department, "
+            "email and so on. Never change, shorten or replace one. Write every other field so the row makes sense for that "
+            "entity: a row for a Finance employee gets finance-style details, an amount fits a customer's size):"
+        )
+        parts.append(json.dumps([{"row": k + 1, "values": e} for k, e in enumerate(entities)], default=str))
+
     seeds = state.get("row_seeds") or []
     if any(seeds):
         parts.append("")
@@ -291,21 +304,25 @@ def _build_user_message(state: dict) -> str:
 
     parts.append("")
     parts.append("fields:")
-    parts.append(json.dumps(_prompt_fields(fields, state.get("option_plan"))))
+    parts.append(json.dumps(_prompt_fields(fields, state.get("option_plan"), state.get("entity_fields"))))
 
     return "\n".join(parts)
 
 
-def _prompt_fields(fields: list[dict], plan: dict | None) -> list[dict]:
+def _prompt_fields(fields: list[dict], plan: dict | None, entity_fields: list[str] | None = None) -> list[dict]:
     """The field records as the model sees them. The option lists of fields that have an assignment are left out: the
-    assigned value is the only one the model may use, and a list of 131 options or 125 years per call is only noise."""
+    assigned value is the only one the model may use, and a list of 131 options or 125 years per call is only noise.
+    Fields that refer to the connected universe get their value only from assigned_entities."""
     assigned = set((plan or {}).get("required") or {})
+    from_universe = set(entity_fields or [])
     out = []
     for f in fields:
         g = {k: v for k, v in f.items() if k != "options"}
         if f["field_name"] in assigned:
             g.pop("allowed_values", None)
             g["value_comes_from"] = "assigned_options"
+        elif f["field_name"] in from_universe:
+            g["value_comes_from"] = "assigned_entities"
         out.append(g)
     return out
 
@@ -339,6 +356,7 @@ async def generate_rows(
     assignments: list[dict] | None = None,
     seeds: list[dict | None] | None = None,
     other_rows: list[dict] | None = None,
+    entities: list[dict] | None = None,
 ) -> tuple[list[dict], list[int], str | None, str | None]:
     """Generate `total` rows in batches of ROWS_PER_LLM_CALL, several batches at a time (GENERATION_CONCURRENCY).
 
@@ -348,7 +366,8 @@ async def generate_rows(
     A wave is read in order; at the first short or failed batch the rest of that wave is dropped and the next wave starts
     from the rows really made, so row k always carries assignment k.
 
-    assignments[k] / seeds[k] belong to row k of this call (the option values and master record that row must carry).
+    assignments[k] / seeds[k] / entities[k] belong to row k of this call (the option values, master record and connected
+    entity values that row must carry).
     other_rows are rows of the same screen that already exist elsewhere (when only some rows are redone), so identifiers
     are not repeated. Returns (rows, rows per batch, resolved geography, error). `error` is only set when no row at all
     could be produced; a later failing batch just ends the loop with the rows already made."""
@@ -358,6 +377,7 @@ async def generate_rows(
     id_like = [f["field_name"] for f in fields if f.get("kind") in ("identifier", "name")]
     assignments = assignments or []
     seeds = seeds or []
+    entities = entities or []
 
     rows: list[dict] = []
     batches: list[int] = []
@@ -365,12 +385,14 @@ async def generate_rows(
     base_state = dict(state)
     base_state.pop("assigned_options", None)
     base_state.pop("row_seeds", None)
+    base_state.pop("assigned_entities", None)
 
     def make_state(start: int, want: int) -> dict:
         st = dict(base_state)
         st["row_count"] = want
         st["assigned_options"] = assignments[start:start + want]
         st["row_seeds"] = seeds[start:start + want]
+        st["assigned_entities"] = entities[start:start + want]
         st["row_offset"] = start
         st["row_total"] = total
         known = list(other_rows or []) + rows
@@ -448,14 +470,30 @@ async def data_generator_agent_node(state: dict) -> dict:
 
     total = state.get("row_count") or DEFAULT_ROW_COUNT  # already raised by the Option Planner when more rows were needed
     plan = state.get("option_plan") or {}
+    entities = _entity_assignments(state, total)
     rows, batches, resolved_geography, error = await generate_rows(
-        state, total, assignments=plan.get("assignments"), seeds=plan.get("seeds"),
+        state, total, assignments=plan.get("assignments"), seeds=plan.get("seeds"), entities=entities,
     )
     if error:
         return {"generated_rows": [], "resolved_geography": None, "generation_error": error, "generation_batches": batches}
 
     logger.info("data_generator_agent_node: generated %d row(s)", len(rows))
-    return {"generated_rows": rows, "resolved_geography": resolved_geography, "generation_error": None, "generation_batches": batches}
+    return {
+        "generated_rows": rows, "resolved_geography": resolved_geography, "generation_error": None, "generation_batches": batches,
+        "entity_assignments": entities,
+    }
+
+
+def _entity_assignments(state: dict, total: int) -> list[dict]:
+    """Which connected-universe record each row carries ([] when the screen refers to no shared entity)."""
+    bindings = state.get("entity_bindings") or []
+    if not bindings:
+        return []
+    master = state.get("entity_master") or {}
+    return entity_assign.assign_rows(
+        bindings, state.get("entity_pool") or {}, total,
+        master=master.get("type"), skip_keys=master.get("skip_keys") or (), seed=f"{state.get('module')}|{state.get('screen')}",
+    )
 
 
 async def regenerate_rows(state: dict, indexes: list[int]) -> list[dict]:
@@ -468,7 +506,11 @@ async def regenerate_rows(state: dict, indexes: list[int]) -> list[dict]:
     keep = [r for i, r in enumerate(rows) if i not in set(indexes)]
     redo_state = dict(state)
     redo_state["regenerating"] = True
-    new_rows, _, _, error = await generate_rows(redo_state, len(indexes), assignments=assignments, seeds=seeds, other_rows=keep)
+    entities = state.get("entity_assignments") or []
+    redo_entities = [entities[i] if i < len(entities) else {} for i in indexes] if entities else []
+    new_rows, _, _, error = await generate_rows(
+        redo_state, len(indexes), assignments=assignments, seeds=seeds, other_rows=keep, entities=redo_entities,
+    )
     if error:
         logger.warning("regenerate_rows: could not redo %d row(s): %s", len(indexes), error)
         return []

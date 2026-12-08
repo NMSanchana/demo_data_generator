@@ -6,7 +6,7 @@ One Postgres database per demo profile.
   - Each profile gets its OWN database on the same server with the same credentials, named
     ddp_<profile-name> (e.g. "Acme Retail" -> ddp_acme_retail; no numbers or hashes are added). It is created automatically when the profile is first saved and dropped
     when the profile is deleted.
-  - Inside a profile database there are 5 fixed tables (see PROFILE_DB_DDL). Generated rows are stored
+  - Inside a profile database there are 6 fixed tables (see PROFILE_DB_DDL; dd_entities holds the connected universe). Generated rows are stored
     as JSONB, so a new screen or a changed field list never needs a table change.
 
       dd_runs            one row per Generate click (a "generation event")
@@ -148,6 +148,21 @@ ALTER TABLE dd_rows ADD COLUMN IF NOT EXISTS push_message TEXT;
 ALTER TABLE dd_rows ADD COLUMN IF NOT EXISTS pushed_at    TIMESTAMPTZ;
 ALTER TABLE dd_rows ADD COLUMN IF NOT EXISTS push_target  TEXT;      -- the APM database the row went to
 CREATE INDEX IF NOT EXISTS ix_dd_rows_push ON dd_rows (screen_version_id, push_status);
+
+-- The connected universe of the profile (service/entity_registry.py): the named entities (employees, customers, branches ...)
+-- that every screen of the demo draws from, so one name is one entity everywhere. basis = the profile settings it was written for.
+CREATE TABLE IF NOT EXISTS dd_entities (
+    id           BIGSERIAL PRIMARY KEY,
+    entity_type  TEXT NOT NULL,
+    seq          INT  NOT NULL,
+    entity_key   TEXT NOT NULL,
+    name         TEXT NOT NULL,
+    attrs        JSONB NOT NULL DEFAULT '{}',
+    basis        TEXT,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (entity_type, entity_key)
+);
+CREATE INDEX IF NOT EXISTS ix_dd_entities_type ON dd_entities (entity_type, seq);
 
 INSERT INTO dd_schema_version (version) VALUES (1) ON CONFLICT DO NOTHING;
 """

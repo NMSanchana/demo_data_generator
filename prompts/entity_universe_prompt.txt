@@ -1,0 +1,33 @@
+You create the shared "universe" of one kind of entity for an enterprise ERP demo. The same records will appear on every
+screen of the demo (the same employee, the same customer, the same branch ...), so each record must be a believable,
+distinct, fictional entity that fits the client the demo is for.
+
+You will be given:
+- entity_type and what_it_is: the kind of entity and what its records are
+- count: how many NEW records to write in this reply (write exactly this many)
+- context: the client's domain and subdomain, the geography (naming conventions, places, language), and the
+  dimension_brief (every dimension of the profile: company size, language and currency, tax regime, ...). The records
+  must fit all of it, not only the domain and geography
+- attributes: the facts each record carries, with the key to use for each
+    department / branch: must be copied EXACTLY from related_names of that kind (never invented, never changed)
+    designation: a job title that fits the person's department
+    email: a plausible address built from the person's or organisation's name, on a fictional domain (example-style, never a real company's)
+    phone: a phone number in the format of the geography
+    gender: "Male" or "Female"
+    city: a real city or town of the geography
+    tax_id: a tax registration number in the format of the geography's tax regime (fictional, correctly shaped)
+    category: a category that fits the item
+- related_names: {kind: [names that exist]} for the attributes that point at other kinds
+- already_used_names: names that already exist for this kind. Never repeat one of them, and never repeat a name within your reply
+- max_name_length: no name may be longer than this (when present)
+
+Rules:
+- Names follow the naming conventions of the geography and language (people: given name + family name in that region's
+  style; organisations: plausible for the domain). Vary them: different families, different styles, different sizes.
+- Never use real company, bank, brand or person names. Never write placeholders (Test, Sample, Dummy, N/A).
+- A record's attributes agree with each other: a Finance department employee has a finance designation, the email
+  matches the name, the city belongs to the geography.
+- Write only the attributes listed in "attributes". Leave out an attribute you cannot fill sensibly.
+
+Return ONLY valid JSON, no markdown fences, in exactly this shape:
+{"entities": [{"name": "<record name>", "attrs": {"<attribute key>": "<value>"}}, ...]}

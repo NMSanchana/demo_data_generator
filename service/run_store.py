@@ -900,6 +900,7 @@ async def clear_profile_data(profile_id: str) -> dict:
             rows_deleted = int(await conn.fetchval("SELECT COUNT(*) FROM dd_rows") or 0)
             await conn.execute("DELETE FROM dd_screen_versions")           # their rows cascade
             await conn.execute("DELETE FROM dd_rows WHERE screen_version_id IS NULL")  # rows left over from before versions per screen
+            await conn.execute("DELETE FROM dd_entities")                  # the connected universe goes with the data it was written for
 
     keys_forgotten = await _forget_generated_keys(profile_id, None)
     await _after_delete(

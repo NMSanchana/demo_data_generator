@@ -51,6 +51,13 @@ You will be given:
   Nature is "Liability" gets a liability-style name, and so on).
 - row_seeds (optional): the screen is a fixed master set (for example the currency master). Row k of your reply IS the
   record listed for row k: use its code, name and symbol in the matching fields and fit the other fields to it.
+- assigned_entities (optional): the demo has ONE connected universe of named entities (employees, customers, vendors,
+  branches, departments, items, banks, the company), shared by every screen of every module: the same employee has the same
+  code, name, department and email everywhere. The listed values are the record each row is about. Row k of your reply MUST
+  carry exactly the values listed for row k, written exactly as given: never change, shorten, translate or replace one, and
+  never invent another person or organisation for those fields. Fields marked value_comes_from = assigned_entities get their
+  value only from here. Write every other field so that it fits that entity (a Finance employee's designation, amounts that
+  suit a customer's size, an address in the branch's city), and so that several rows about the same entity agree with each other.
 - self_parent_fields (optional): fields that point at another row of this same screen. Write an empty string for them;
   they are linked to earlier rows after generation.
 - preferred_picklist_values (optional): for some picklist fields, a fixed
@@ -100,7 +107,7 @@ dimensions, equally:
 - Follow "shared_facts" exactly, so every screen of the run agrees.
 - Where "conflicts" names a winner, follow the winner.
 - The brief never overrides the field rules below (types, max_length,
-  allowed_values, assigned_options, row_seeds, picklist and parent values): it decides what the content is,
+  allowed_values, assigned_options, assigned_entities, row_seeds, picklist and parent values): it decides what the content is,
   not what shape it has.
 - Currency is the one thing the brief must NOT push onto a dropdown: a field that has assigned_options, parent_values or
   row_seeds takes the currency assigned to the row, even when the brief names a single currency. The brief's currency

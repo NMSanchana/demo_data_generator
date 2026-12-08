@@ -56,6 +56,16 @@ class GeneratorState(TypedDict, total=False):
     self_parent_fields: dict
     seed_rows: list[dict]
 
+    # The connected universe (service/entity_registry.py): fields of this screen that refer to a shared entity (employee,
+    # customer, branch ...). entity_bindings = the groups of fields, entity_pool = the records they may use, entity_master =
+    # {"type", "skip_keys"} when this screen IS the master of one kind, entity_fields = every bound field name.
+    # entity_assignments (output) = the record values each row carries. All empty when the screen refers to no entity.
+    entity_bindings:    list[dict]
+    entity_pool:        dict
+    entity_master:      dict | None
+    entity_fields:      list[str]
+    entity_assignments: list[dict]
+
     # Option Planner output: per-row assignment of real options / parent values, and the (possibly raised) row count.
     option_plan:    dict | None
     review_round:   int

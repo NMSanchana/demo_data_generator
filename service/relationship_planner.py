@@ -14,6 +14,10 @@ Two levels, both read from what KMS already knows (service/kms_catalog.py):
      Uses the foreign key stored on each field (fk_table / fk_column). After a parent screen is generated, its values
      become the ONLY allowed values for the child's field.
 
+  3. ENTITY level (entity_bindings / entity_master) -- "EmployeeName on Leave Request is the SAME employee as on Employee Master".
+     Name-like fields that refer to a shared entity (employee, customer, vendor, branch, department, item, bank, company)
+     are found from the field names and bound to the profile's connected universe (service/entity_registry.py).
+
 Nothing here calls the LLM or APM. Every function is safe to call with partial data: missing information
 means "no relationship found", never an error.
 """
@@ -23,7 +27,7 @@ import os
 import re
 from typing import Any
 
-from service import active_flags, kms_catalog
+from service import active_flags, entity_types, kms_catalog
 
 logger = logging.getLogger(__name__)
 
@@ -363,3 +367,67 @@ def self_parent_fields(fields: list[dict], own_screen_id: str, owners: dict[str,
                 out[f["field_name"]] = g["field_name"]
                 break
     return out
+
+# ----------------------------------------------------------------------
+# Entity level: fields that refer to the same real-world entity on every screen
+# ----------------------------------------------------------------------
+
+_BINDABLE_KINDS = {"identifier", "name", "picklist", "input"}
+
+
+def entity_master(screen_name: str, fields: list[dict]) -> str | None:
+    """The entity kind this screen is the MASTER of ('Employee Master' -> 'employee'), or None. The screen must also carry
+    that entity's own code or name field, so a screen only named like an entity is not mistaken for its master."""
+    kind = entity_types.master_type_for_name(screen_name)
+    if not kind:
+        return None
+    for f in fields:
+        p = entity_types.parse_field(f.get("field_name"))
+        if p and p["type"] == kind and not p["ref"] and p["role"] in ("key", "name"):
+            return kind
+    return None
+
+
+def entity_bindings(
+    fields: list[dict],
+    screen_name: str = "",
+    skip: set[str] | None = None,
+    master: str | None = None,
+) -> list[dict]:
+    """
+    Groups of this screen's fields that refer to one shared entity:
+      {"type", "ref", "key_field", "name_field", "attr_fields": {field: attr}, "rel_key_fields": {field: attr}}
+    ref is None for the row's own record and a list of words for another record of the same kind (ReportingManagerName).
+
+    Left out: fields in `skip` (they take values from a parent screen or point at the screen's own rows), dropdowns that
+    have real options (their options are the truth), and fields whose name does not clearly say which entity they mean.
+    A group needs a code or a name field; a lone attribute (EmployeeEmail without a name) binds nothing.
+    """
+    skip = set(skip or [])
+    blocked = entity_types.NO_BIND_ON.get(master or "", set())
+    groups: dict[tuple, dict] = {}
+    for f in fields:
+        name = f.get("field_name")
+        if not name or name in skip or f.get("kind") not in _BINDABLE_KINDS:
+            continue
+        if f.get("options") or f.get("allowed_values"):
+            continue
+        p = entity_types.parse_field(name)
+        if not p or p["type"] in blocked:
+            continue
+        if p["bare"] and f.get("kind") not in ("picklist", "input"):
+            continue
+        ref = list(p["ref"]) if p["ref"] else None
+        g = groups.setdefault((p["type"], tuple(ref) if ref else None), {
+            "type": p["type"], "ref": ref, "key_field": None, "name_field": None, "attr_fields": {}, "rel_key_fields": {},
+        })
+        role = p["role"]
+        if role == "key":
+            g["key_field"] = g["key_field"] or name
+        elif role == "name":
+            g["name_field"] = g["name_field"] or name
+        elif role == "attr":
+            g["attr_fields"][name] = p["attr"]
+        elif role == "rel_key":
+            g["rel_key_fields"][name] = p["attr"]
+    return [g for g in groups.values() if g["key_field"] or g["name_field"]]
