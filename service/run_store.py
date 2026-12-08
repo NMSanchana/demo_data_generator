@@ -640,7 +640,7 @@ async def get_rows(
 
         filtered = int(await conn.fetchval(f"SELECT COUNT(*) FROM dd_rows WHERE {where}", *args) or 0)
         rows = await conn.fetch(
-            f"SELECT id, row_index, run_id, edited, data, push_status, push_message, pushed_at, push_target "
+            f"SELECT id, row_index, run_id, edited, source, data, push_status, push_message, pushed_at, push_target "
             f"FROM dd_rows WHERE {where} "
             f"ORDER BY row_index LIMIT ${len(args) + 1} OFFSET ${len(args) + 2}",
             *args, limit, offset,
@@ -661,7 +661,7 @@ async def get_rows(
         "pushed_total": int(pt["saved"] or 0), "push_failed_total": int(pt["failed"] or 0),
         "rows": [
             {
-                "id": r["id"], "row_index": r["row_index"], "run_id": r["run_id"], "edited": r["edited"],
+                "id": r["id"], "row_index": r["row_index"], "run_id": r["run_id"], "edited": r["edited"], "source": r["source"],
                 "is_new": new_run_id is not None and r["run_id"] == new_run_id,
                 "push_status": r["push_status"], "push_message": r["push_message"],
                 "pushed_at": r["pushed_at"], "push_target": r["push_target"],
@@ -1091,3 +1091,223 @@ async def get_current_bundle(profile_id: str) -> dict | None:
         "profile": {"id": profile["id"], "name": profile.get("name")},
         "screens": screens,
     }
+
+
+# ══ editing rows by hand ══════════════════════════════════════════════════════
+
+_FIND_ROW_SQL = (
+    "SELECT id FROM dd_rows WHERE screen_version_id = $1 AND data = $2::jsonb "
+    "ORDER BY (push_status IS DISTINCT FROM 'saved') DESC, id LIMIT 1"
+)
+
+
+async def _renumber(conn: asyncpg.Connection, screen_version_id: int) -> int:
+    await conn.execute(
+        "UPDATE dd_rows r SET row_index = n.rn - 1 FROM ("
+        "  SELECT id, ROW_NUMBER() OVER (ORDER BY row_index, id) AS rn FROM dd_rows WHERE screen_version_id = $1"
+        ") n WHERE r.id = n.id AND r.row_index <> n.rn - 1",
+        screen_version_id,
+    )
+    total = int(await conn.fetchval("SELECT COUNT(*) FROM dd_rows WHERE screen_version_id = $1", screen_version_id) or 0)
+    await conn.execute("UPDATE dd_screen_versions SET row_count = $2, updated_at = NOW() WHERE id = $1", screen_version_id, total)
+    return total
+
+
+async def _append_manual(conn: asyncpg.Connection, version, rows: list[dict], after_row_id: int | None = None) -> list[dict] | None:
+    link = await conn.fetchrow(
+        "SELECT id, run_id FROM dd_run_screens WHERE screen_version_id = $1 ORDER BY id DESC LIMIT 1", version["id"]
+    )
+    if link is None:
+        return None
+    start = None
+    if after_row_id is not None:
+        pos = await conn.fetchval(
+            "SELECT row_index FROM dd_rows WHERE id = $1 AND screen_version_id = $2", after_row_id, version["id"]
+        )
+        if pos is not None:
+            await conn.execute(
+                "UPDATE dd_rows SET row_index = row_index + $3 WHERE screen_version_id = $1 AND row_index > $2",
+                version["id"], pos, len(rows),
+            )
+            start = pos + 1
+    if start is None:
+        start = int(await conn.fetchval("SELECT COALESCE(MAX(row_index), -1) + 1 FROM dd_rows WHERE screen_version_id = $1", version["id"]))
+    made = []
+    for i, data in enumerate(rows):
+        rid = await conn.fetchval(
+            "INSERT INTO dd_rows (run_screen_id, run_id, screen, row_index, data, screen_version_id, edited, source) "
+            "VALUES ($1, $2, $3, $4, $5::jsonb, $6, TRUE, 'manual') RETURNING id",
+            link["id"], link["run_id"], version["screen"], start + i, data, version["id"],
+        )
+        made.append({"id": rid, "row_index": start + i})
+    return made
+
+
+async def _remember_keys(profile_id: str, key: str, fields, rows: list[dict]) -> None:
+    try:
+        from service import key_history
+        names = key_history.identifier_field_names(_as_json(fields) or [])
+        if names:
+            await key_history._record(profile_id, key, {n: [r.get(n) for r in rows] for n in names}, "generated")
+    except Exception:
+        logger.exception("run_store: could not remember the identifiers of the edited rows of profile %s", profile_id)
+
+
+async def _after_edit(profile_id: str, *, entity_id: str | None, entity_name: str, summary: str, meta: dict) -> None:
+    try:
+        profile = await profiles_service.get_profile(profile_id)
+        await audit_service.log(
+            entity_type="generation", action="updated", profile_id=profile_id,
+            entity_id=entity_id, entity_name=entity_name, summary=summary,
+            meta={**meta, "profile_name": (profile or {}).get("name")},
+        )
+        await stats_service.sync_profile(profile_id, [])
+    except Exception:
+        logger.exception("run_store: edited data of profile %s but could not update the history/summary", profile_id)
+
+
+async def add_rows(profile_id: str, screen_version_id: int, rows: list[dict], after_row_id: int | None = None) -> dict:
+    pool = await _profile_pool(profile_id)
+    if pool is None:
+        return {"ok": False, "status": 404, "error": "This profile has no database yet."}
+    if not rows:
+        return {"ok": False, "status": 400, "error": "There are no rows to add."}
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", _ADVISORY_LOCK_KEY)
+            version = await conn.fetchrow(
+                "SELECT id, screen, screen_key, fields FROM dd_screen_versions WHERE id = $1", screen_version_id
+            )
+            if version is None:
+                return {"ok": False, "status": 404, "error": "Version not found."}
+            made = await _append_manual(conn, version, rows, after_row_id)
+            if made is None:
+                return {"ok": False, "status": 409, "error": "This version has no generation record the rows can be attached to."}
+            total = await _renumber(conn, screen_version_id)
+            fresh = await conn.fetch("SELECT id, row_index FROM dd_rows WHERE id = ANY($1::bigint[]) ORDER BY row_index", [m["id"] for m in made])
+    await _remember_keys(profile_id, version["screen_key"], version["fields"], rows)
+    await _after_edit(
+        profile_id, entity_id=version["screen_key"], entity_name=version["screen"],
+        summary=f"Added {len(rows)} row(s) by hand to '{version['screen']}'",
+        meta={"screen_key": version["screen_key"], "screen_version_id": screen_version_id, "rows_added": len(rows)},
+    )
+    return {"ok": True, "screen": version["screen"], "row_count": total, "rows": [{"id": r["id"], "row_index": r["row_index"]} for r in fresh]}
+
+
+async def update_row(profile_id: str, row_id: int, data: dict) -> dict:
+    pool = await _profile_pool(profile_id)
+    if pool is None:
+        return {"ok": False, "status": 404, "error": "This profile has no database yet."}
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", _ADVISORY_LOCK_KEY)
+            r = await conn.fetchrow(
+                "SELECT r.id, r.push_status, r.screen_version_id, v.screen, v.screen_key, v.fields "
+                "FROM dd_rows r JOIN dd_screen_versions v ON v.id = r.screen_version_id WHERE r.id = $1",
+                row_id,
+            )
+            if r is None:
+                return {"ok": False, "status": 404, "error": "Row not found."}
+            if r["push_status"] == "saved":
+                return {"ok": False, "status": 409, "error": "This row is already saved in APM, so it cannot be edited here."}
+            await conn.execute(
+                "UPDATE dd_rows SET data = $2::jsonb, edited = TRUE, "
+                "source = CASE WHEN source = 'manual' THEN 'manual' ELSE 'edited' END, "
+                "push_message = CASE WHEN push_status = 'failed' THEN NULL ELSE push_message END, "
+                "push_status = CASE WHEN push_status = 'failed' THEN NULL ELSE push_status END "
+                "WHERE id = $1",
+                row_id, data,
+            )
+            await conn.execute("UPDATE dd_screen_versions SET updated_at = NOW() WHERE id = $1", r["screen_version_id"])
+    await _remember_keys(profile_id, r["screen_key"], r["fields"], [data])
+    await _after_edit(
+        profile_id, entity_id=r["screen_key"], entity_name=r["screen"],
+        summary=f"Edited a row of '{r['screen']}'",
+        meta={"screen_key": r["screen_key"], "screen_version_id": r["screen_version_id"], "row_id": row_id},
+    )
+    return {"ok": True, "row_id": row_id, "screen": r["screen"]}
+
+
+async def delete_rows(profile_id: str, row_ids: list[int]) -> dict:
+    pool = await _profile_pool(profile_id)
+    if pool is None:
+        return {"ok": False, "status": 404, "error": "This profile has no database yet."}
+    ids = [int(i) for i in row_ids]
+    if not ids:
+        return {"ok": False, "status": 400, "error": "There are no rows to delete."}
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", _ADVISORY_LOCK_KEY)
+            gone = await conn.fetch("DELETE FROM dd_rows WHERE id = ANY($1::bigint[]) RETURNING screen_version_id, screen", ids)
+            if not gone:
+                return {"ok": False, "status": 404, "error": "Rows not found."}
+            totals = {}
+            for vid in {g["screen_version_id"] for g in gone}:
+                totals[vid] = await _renumber(conn, vid)
+            keys = await conn.fetch("SELECT id, screen, screen_key FROM dd_screen_versions WHERE id = ANY($1::bigint[])", list(totals))
+    for k in keys:
+        n = sum(1 for g in gone if g["screen_version_id"] == k["id"])
+        await _after_edit(
+            profile_id, entity_id=k["screen_key"], entity_name=k["screen"],
+            summary=f"Deleted {n} row(s) of '{k['screen']}'",
+            meta={"screen_key": k["screen_key"], "screen_version_id": k["id"], "rows_deleted": n},
+        )
+    return {"ok": True, "rows_deleted": len(gone), "row_counts": {str(v): t for v, t in totals.items()}}
+
+
+async def apply_generator_changes(
+    profile_id: str, screen_id: str | None, screen: str,
+    edits: list[dict], adds: list[dict], deletes: list[dict],
+) -> dict:
+    pool = await _profile_pool(profile_id)
+    if pool is None:
+        return {"ok": False, "status": 404, "error": "This profile has no database yet."}
+    keys = [screen_key(screen_id, screen)]
+    if screen and str(screen).strip().upper() not in keys:
+        keys.append(str(screen).strip().upper())
+    edited = added = deleted = missed = 0
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", _ADVISORY_LOCK_KEY)
+            version = await conn.fetchrow(
+                "SELECT id, screen, screen_key, fields FROM dd_screen_versions "
+                "WHERE screen_key = ANY($1::text[]) AND is_current ORDER BY version_no DESC LIMIT 1",
+                keys,
+            )
+            if version is None:
+                return {"ok": False, "status": 404, "error": "This screen has no stored data in the profile, so the changes could not be saved."}
+            vid = version["id"]
+            for e in edits:
+                rid = await conn.fetchval(_FIND_ROW_SQL, vid, e["original"])
+                saved = rid is not None and await conn.fetchval("SELECT push_status = 'saved' FROM dd_rows WHERE id = $1", rid)
+                if rid is None or saved:
+                    missed += 1
+                    continue
+                await conn.execute(
+                    "UPDATE dd_rows SET data = $2::jsonb, edited = TRUE, "
+                    "source = CASE WHEN source = 'manual' THEN 'manual' ELSE 'edited' END WHERE id = $1",
+                    rid, e["data"],
+                )
+                edited += 1
+            for d in deletes:
+                rid = await conn.fetchval(_FIND_ROW_SQL, vid, d)
+                if rid is None:
+                    missed += 1
+                    continue
+                await conn.execute("DELETE FROM dd_rows WHERE id = $1", rid)
+                deleted += 1
+            if adds:
+                made = await _append_manual(conn, version, adds)
+                if made is None:
+                    missed += len(adds)
+                else:
+                    added = len(made)
+            total = await _renumber(conn, vid)
+    await _remember_keys(profile_id, version["screen_key"], version["fields"], [e["data"] for e in edits] + list(adds))
+    if edited or added or deleted:
+        await _after_edit(
+            profile_id, entity_id=version["screen_key"], entity_name=version["screen"],
+            summary=f"Saved changes to '{version['screen']}': {edited} edited, {added} added, {deleted} deleted",
+            meta={"screen_key": version["screen_key"], "screen_version_id": vid, "edited": edited, "added": added, "deleted": deleted},
+        )
+    return {"ok": True, "edited": edited, "added": added, "deleted": deleted, "missed": missed, "row_count": total, "screen_version_id": vid}

@@ -233,6 +233,70 @@ async def get_screen_version_bundle(profile_id: str, screen_version_id: int):
     return _bundle_response(bundle, f"{_slug(profile_id, 'profile')}-{_slug(entry['screen'], 'screen')}-v{entry['version_no']}.json")
 
 
+MAX_ROWS_PER_CALL = 5000
+
+
+def _row_list(value, name: str) -> list[dict]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(r, dict) for r in value):
+        raise HTTPException(status_code=422, detail=f"{name} must be a list of rows")
+    if len(value) > MAX_ROWS_PER_CALL:
+        raise HTTPException(status_code=400, detail=f"At most {MAX_ROWS_PER_CALL} rows per request")
+    return value
+
+
+def _check(result: dict) -> dict:
+    if not result.get("ok"):
+        raise HTTPException(status_code=int(result.get("status") or 400), detail=result.get("error") or "Not saved")
+    return result
+
+
+@router.post("/AddScreenRows")
+async def add_screen_rows(body: dict):
+    profile_id, version_id = body.get("profile_id"), body.get("screen_version_id")
+    rows = _row_list(body.get("rows"), "rows")
+    if not profile_id or not isinstance(version_id, int) or not rows:
+        raise HTTPException(status_code=422, detail="profile_id, screen_version_id and rows are required")
+    await _require_profile(profile_id)
+    after = body.get("after_row_id")
+    return _check(await run_store.add_rows(profile_id, version_id, rows, after if isinstance(after, int) else None))
+
+
+@router.post("/SaveScreenRow")
+async def save_screen_row(body: dict):
+    profile_id, row_id, data = body.get("profile_id"), body.get("row_id"), body.get("data")
+    if not profile_id or not isinstance(row_id, int) or not isinstance(data, dict):
+        raise HTTPException(status_code=422, detail="profile_id, row_id and data are required")
+    await _require_profile(profile_id)
+    return _check(await run_store.update_row(profile_id, row_id, data))
+
+
+@router.post("/DeleteScreenRows")
+async def delete_screen_rows(body: dict):
+    profile_id, row_ids = body.get("profile_id"), body.get("row_ids")
+    if not profile_id or not isinstance(row_ids, list) or not row_ids or not all(isinstance(i, int) for i in row_ids):
+        raise HTTPException(status_code=422, detail="profile_id and row_ids are required")
+    if len(row_ids) > MAX_ROWS_PER_CALL:
+        raise HTTPException(status_code=400, detail=f"At most {MAX_ROWS_PER_CALL} rows per request")
+    await _require_profile(profile_id)
+    return _check(await run_store.delete_rows(profile_id, row_ids))
+
+
+@router.post("/SyncGeneratorRows")
+async def sync_generator_rows(body: dict):
+    profile_id, screen = body.get("profile_id"), body.get("screen")
+    if not profile_id or not screen:
+        raise HTTPException(status_code=422, detail="profile_id and screen are required")
+    edits = _row_list(body.get("edits"), "edits")
+    if not all(isinstance(e.get("original"), dict) and isinstance(e.get("data"), dict) for e in edits):
+        raise HTTPException(status_code=422, detail="every edit needs original and data")
+    adds = _row_list(body.get("adds"), "adds")
+    deletes = _row_list(body.get("deletes"), "deletes")
+    await _require_profile(profile_id)
+    return _check(await run_store.apply_generator_changes(profile_id, body.get("screen_id"), screen, edits, adds, deletes))
+
+
 @router.get("/GetRules")
 async def get_rules():
     return await profiles_service.list_rules()

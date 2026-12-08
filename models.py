@@ -384,3 +384,47 @@ class PlanPreviewResponse(BaseModel):
     screens:     list[PlanPreviewScreen] = Field(default_factory=list, description="Every screen of the run, parents first, then what will happen to it")
     notices:     list[PlanNotice] = Field(default_factory=list, description="Same notices as /plan (related screens)")
     unresolved:  list[str] = Field(default_factory=list, description="Requested screens KMS does not know (they cannot be generated)")
+
+class VerifyRowInput(BaseModel):
+    row_id: int | None = Field(None, description="Id of the stored row (profile data page); None for a Generator row")
+    data: dict[str, Any] = Field(..., description="The row as it is now, with every edit")
+    edited: bool = Field(False, description="The row was changed or added by a person after it was generated")
+    pushed: bool = Field(False, description="The row is already saved in APM")
+
+
+class VerifyRowsRequest(BaseModel):
+    profile_id: str | None = Field(None, description="Used to read the parent screens' stored values and the profile's connected universe")
+    module: str | None = None
+    screen: str
+    screen_id: str | None = None
+    fields: list[dict] = Field(default_factory=list, description="The screen's field records as returned with the rows; read from KMS when empty or incomplete")
+    rows: list[VerifyRowInput] = Field(..., min_length=1, max_length=20000)
+    domain: str | None = None
+    geography: str | None = None
+    use_agent: bool = Field(True, description="Also let the verifying agent judge meaning and plausibility and propose fixes the rules cannot")
+
+
+class VerifyIssue(BaseModel):
+    field: str | None = None
+    severity: Literal["error", "warning"]
+    code: str
+    message: str
+    suggestion: Any = Field(None, description="The value this cell should have; applying it fixes the issue")
+    source: str = Field("rules", description="rules | universe | agent | rules+agent")
+
+
+class VerifyRowResult(BaseModel):
+    index: int
+    row_id: int | None = None
+    status: Literal["ok", "warn", "block"]
+    issues: list[VerifyIssue] = Field(default_factory=list)
+
+
+class VerifyRowsResponse(BaseModel):
+    ok: int = 0
+    warn: int = 0
+    block: int = 0
+    can_push: bool = Field(True, description="False while any row has an error")
+    rows: list[VerifyRowResult] = Field(default_factory=list)
+    agent_used: bool = False
+    notes: list[str] = Field(default_factory=list)

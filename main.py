@@ -22,6 +22,8 @@ from models import (
     SaveRowRequest,
     SaveRowResponse,
     StorageInfo,
+    VerifyRowsRequest,
+    VerifyRowsResponse,
 )
 from workflow.graph import generator_graph
 from service.apm_client import execute_save
@@ -32,7 +34,7 @@ from service import consistency_check, entity_assign, entity_registry, locale_ru
 from service.postgres_client import init_pool, close_pool
 from service import profile_db, run_store, kms_catalog, job_store, stats_service, key_history, column_limits, unique_fields
 from service import apm_errors, field_types, learned_values
-from service import active_flags, apm_lookup
+from service import active_flags, apm_lookup, row_verifier
 from service.push_fixer import PushFixer
 from service.run_log import RunLog, plain_error
 from Agents import architecture_agent
@@ -1133,6 +1135,21 @@ async def _screen_rules(screen_id: str | None) -> tuple[dict[str, dict[str, obje
 # APM reports ONE problem per attempt (one too-long column, one duplicate key, one wrong type), so a row with several needs
 # several attempts. Everything learned is remembered, so only the first rows of a screen ever need more than one.
 MAX_FIX_RETRIES = int(os.getenv("SAVE_ROW_MAX_FIX_RETRIES", "25"))
+
+
+@app.post("/verify-rows", response_model=VerifyRowsResponse)
+async def verify_rows(request: VerifyRowsRequest):
+    return await row_verifier.verify(
+        profile_id=request.profile_id,
+        module=request.module,
+        screen=request.screen,
+        screen_id=request.screen_id,
+        fields=request.fields,
+        rows=[r.model_dump() for r in request.rows],
+        domain=request.domain,
+        geography=request.geography,
+        use_agent=request.use_agent,
+    )
 
 
 @app.post("/save-row", response_model=SaveRowResponse)

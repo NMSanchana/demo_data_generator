@@ -147,6 +147,7 @@ ALTER TABLE dd_rows ADD COLUMN IF NOT EXISTS push_status  TEXT;
 ALTER TABLE dd_rows ADD COLUMN IF NOT EXISTS push_message TEXT;
 ALTER TABLE dd_rows ADD COLUMN IF NOT EXISTS pushed_at    TIMESTAMPTZ;
 ALTER TABLE dd_rows ADD COLUMN IF NOT EXISTS push_target  TEXT;      -- the APM database the row went to
+ALTER TABLE dd_rows ADD COLUMN IF NOT EXISTS source       TEXT;      -- NULL = generated | 'edited' = changed by hand | 'manual' = added by hand
 CREATE INDEX IF NOT EXISTS ix_dd_rows_push ON dd_rows (screen_version_id, push_status);
 
 -- The connected universe of the profile (service/entity_registry.py): the named entities (employees, customers, branches ...)
