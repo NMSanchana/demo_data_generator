@@ -27,6 +27,10 @@ class GeneratorState(TypedDict, total=False):
     # The profile's dimensions, read once per request by Agents/dimension_brief_agent.py: what every pick means for the
     # data, the facts the picks agree on and which pick wins a disagreement. None when the profile has no picks.
     dimension_brief: dict | None
+    # The same dimensions as plain rules (service/locale_rules.py): the profile's currency, languages, country, size.
+    profile_rules: dict | None
+    # {value of a currency-master cell: ISO code}, so a currency link holding a code like "CUR-002" is understood.
+    currency_aliases: dict
 
     # Already-resolved by the pre-pass in main.py (architecture_agent +
     # schema_extraction step) -- this graph does not re-resolve or

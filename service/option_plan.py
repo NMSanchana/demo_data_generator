@@ -14,6 +14,9 @@ counting that a language model gets wrong at 100+ rows:
   plan_volume          how many rows the screen gets and why (the decision itself is service/volume_planner.py)
   representative_rows  when fewer rows than combinations are wanted (volume_mode "exact"): the most representative ones
 
+Currency / language / country dropdowns are special (service/locale_rules.py): ALL of their own options are used, however
+long the list (up to LOCALE_ALL_OPTIONS_MAX), and when fewer rows than options are wanted the profile's own comes first.
+
 Nothing here calls the LLM, PIE, APM or the database.
 """
 
@@ -25,7 +28,7 @@ import random
 import re
 from typing import Any
 
-from service import volume_planner
+from service import locale_rules, volume_planner
 
 logger = logging.getLogger(__name__)
 
@@ -128,16 +131,19 @@ def clean_options(raw: Any) -> list[dict]:
 # ----------------------------------------------------------------------
 
 def closed_fields(fields: list[dict]) -> list[dict]:
-    """[{name, label, options: [labels], codes: {label: code}, kind}] for every field that has a real option list."""
+    """[{name, label, options: [labels], codes: {label: code}, tag}] for every field that has a real option list.
+    tag is "currency" | "language" | "country" | None."""
     out: list[dict] = []
     for f in fields:
-        if f.get("kind") == "identifier":
-            continue
         raw = f.get("options") or f.get("allowed_values")
         opts = clean_options(raw)
         if not opts:
             continue
+        tag = locale_rules.field_tag(f, [o["label"] for o in opts])
+        if f.get("kind") == "identifier" and not tag:
+            continue
         out.append({
+            "tag": tag,
             "name": f["field_name"],
             "label": f.get("label") or f["field_name"],
             "options": [o["label"] for o in opts],
@@ -320,14 +326,35 @@ def analyse(fields: list[dict], parent_values: dict[str, list] | None) -> dict:
     large = large_list_size()
     closed_names = {c["name"] for c in cl}
     link_tables = {f["field_name"]: str(f.get("fk_table") or "").upper() for f in fields}
+    link_tags = {f["field_name"]: locale_rules.field_tag(f) for f in fields if f.get("fk_table")}
+    locale_max = locale_rules.all_options_max()
+    every = {c["name"] for c in cl if c["tag"] and large < len(c["options"]) <= locale_max}
     return {
         "combination": [c for c in cl if 2 <= len(c["options"]) <= large and c["name"] not in parent_values],
         "single": [c for c in cl if len(c["options"]) == 1 and c["name"] not in parent_values],
-        "long": [c for c in cl if len(c["options"]) > large and c["name"] not in parent_values],
+        "locale": [c for c in cl if c["name"] in every and c["name"] not in parent_values],
+        "long": [c for c in cl if len(c["options"]) > large and c["name"] not in every and c["name"] not in parent_values],
         "checkbox": [f["field_name"] for f in fields if f.get("kind") == "checkbox" and f["field_name"] not in closed_names
                      and f["field_name"] not in parent_values],
-        "linked": {n: {"values": list(v), "table": link_tables.get(n, "")} for n, v in parent_values.items() if v},
+        "linked": {n: {"values": list(v), "table": link_tables.get(n, ""), "tag": link_tags.get(n)}
+                   for n, v in parent_values.items() if v},
     }
+
+
+def _every_linked(info: dict) -> bool:
+    """A link to the currency / language / country master uses every parent value, not only as many as there are rows."""
+    return info["table"] == currency_table() or (bool(info.get("tag")) and len(info["values"]) <= locale_rules.all_options_max())
+
+
+def _locale_need(a: dict, labels: dict[str, str]) -> tuple[int, str]:
+    """(rows needed so every currency / language / country appears, the words for the reason sentence)."""
+    need, text = 0, ""
+    items = [(c["name"], len(c["options"])) for c in a["locale"]]
+    items += [(n, len(i["values"])) for n, i in a["linked"].items() if _every_linked(i)]
+    for name, n in items:
+        if n > need:
+            need, text = n, f"all {n} options of {labels.get(name, name)}"
+    return need, text
 
 
 def plan_volume(fields: list[dict], parent_values: dict[str, list] | None, requested: int | None, exclude: list[dict] | None = None,
@@ -338,14 +365,11 @@ def plan_volume(fields: list[dict], parent_values: dict[str, list] | None, reque
     a = analyse(fields, parent_values)
     combos, mode, possible, _, _ = build_combinations(a["combination"], exclude or [], "count")
     need = len(combos) if a["combination"] else 0
-    cur = currency_table()
-    cur_need = 0
-    for info in a["linked"].values():
-        if info["table"] == cur:
-            cur_need = max(cur_need, len(info["values"]))
+    loc_need, loc_text = _locale_need(a, {f["field_name"]: _label(f) for f in fields})
+    text = loc_text if loc_need > need else _combo_text(a["combination"], need, mode, possible)
     return volume_planner.decide(
-        requested=requested, mode=volume_mode, combo_need=need, combo_text=_combo_text(a["combination"], need, mode, possible),
-        currency_need=cur_need, case_floor=case_floor, case_text=case_text, seed_count=seed_count, existing_total=existing_total,
+        requested=requested, mode=volume_mode, combo_need=need, combo_text=text,
+        currency_need=loc_need, case_floor=case_floor, case_text=case_text, seed_count=seed_count, existing_total=existing_total,
         pairwise=(mode == "pairwise"),
     )
 
@@ -368,6 +392,7 @@ def plan_assignments(
     volume_mode: str = "at_least",
     case_floor: int = 0,
     case_text: str = "",
+    preferred: dict | None = None,
 ) -> dict:
     """Decide, for every row, which option / parent value each closed or linked field must carry.
 
@@ -385,20 +410,21 @@ def plan_assignments(
     a = analyse(fields, parent_values)
     labels = {f["field_name"]: _label(f) for f in fields}
     rng = _rng(seed + "|assign")
-    cur = currency_table()
+    preferred = preferred or {}
+
+    def own_first(values: list, tag: str | None) -> list:
+        """The profile's own currency / language / country first, so it appears even when there are few rows."""
+        return sorted(values, key=lambda v: not locale_rules.matches(tag, v, preferred.get(tag or "")))
 
     combos, mode, possible, excluded, pair_info = build_combinations(a["combination"], exclude or [], seed)
     n_all = len(combos)
 
-    cur_need = 0
-    for info in a["linked"].values():
-        if info["table"] == cur:
-            cur_need = max(cur_need, len(info["values"]))
-
+    combo_need = n_all if a["combination"] else 0
+    loc_need, loc_text = _locale_need(a, labels)
     vol = volume_planner.decide(
         requested=requested, mode=volume_mode,
-        combo_need=n_all if a["combination"] else 0, combo_text=_combo_text(a["combination"], n_all, mode, possible),
-        currency_need=cur_need, case_floor=case_floor, case_text=case_text,
+        combo_need=combo_need, combo_text=loc_text if loc_need > combo_need else _combo_text(a["combination"], n_all, mode, possible),
+        currency_need=loc_need, case_floor=case_floor, case_text=case_text,
         seed_count=len(seed_rows or []), existing_total=existing_total, pairwise=(mode == "pairwise"),
     )
     rows_n = vol["rows"]
@@ -409,6 +435,10 @@ def plan_assignments(
         mode = "continue"
     elif vol["limited_from"] and rows_n < n_all:
         combos = representative_rows(combos, a["combination"], rows_n, seed)
+        for cf in a["combination"]:
+            own = next((o for o in cf["options"] if locale_rules.matches(cf["tag"], o, preferred.get(cf["tag"] or ""))), None)
+            if own is not None and combos and not any(c.get(cf["name"]) == own for c in combos):
+                combos[0] = {**combos[0], cf["name"]: own}
     n_combo = len(combos)
 
     assignments: list[dict] = [{} for _ in range(rows_n)]
@@ -431,6 +461,16 @@ def plan_assignments(
         required[cf["name"]] = {"kind": "single", "label": labels[cf["name"]], "values": [norm_value(cf["options"][0])],
                                 "shown": list(cf["options"]), "total": 1}
 
+    for cf in a["locale"]:
+        order = list(cf["options"])
+        _rng(seed + "|locale|" + cf["name"]).shuffle(order)
+        order = own_first(order, cf["tag"])
+        for i in range(rows_n):
+            assignments[i][cf["name"]] = order[(start + i) % len(order)]
+        shown = order[:min(len(order), rows_n)]
+        required[cf["name"]] = {"kind": "locale", "label": labels[cf["name"]], "values": [norm_value(v) for v in shown],
+                                "shown": shown, "total": len(order)}
+
     for cf in a["long"]:
         order = list(cf["options"])
         _rng(seed + "|long|" + cf["name"]).shuffle(order)
@@ -448,13 +488,14 @@ def plan_assignments(
     for name, info in a["linked"].items():
         vals = list(info["values"])
         _rng(seed + "|link|" + name).shuffle(vals)
+        vals = own_first(vals, info.get("tag"))
         for i in range(rows_n):
             assignments[i][name] = vals[(start + i) % len(vals)]
-        every = info["table"] == cur
-        need_n = len(vals) if every else min(len(vals), rows_n)
+        every = _every_linked(info)
+        need_n = min(len(vals), rows_n)
         required[name] = {"kind": "currency" if every else "linked", "label": labels[name],
-                          "values": [norm_value(v) for v in vals] if every else [], "shown": vals, "total": len(vals),
-                          "need": need_n}
+                          "values": [norm_value(v) for v in vals[:need_n]] if every else [],
+                          "shown": vals[:need_n] if every else vals, "total": len(vals), "need": need_n}
 
     return {
         "row_count": rows_n,
@@ -493,10 +534,10 @@ def audit(rows: list[dict], plan: dict) -> dict:
     missing: list[str] = []
     for name, req in (plan.get("required") or {}).items():
         used = {norm_value(r.get(name)) for r in rows if r.get(name) not in (None, "")}
-        if req["kind"] in ("combination", "single", "currency", "checkbox"):
+        if req["kind"] in ("combination", "single", "currency", "locale", "checkbox"):
             wanted = req["values"]
             hit = sum(1 for v in wanted if v in used)
-            total = req["total"] if req["kind"] == "combination" else (len(wanted) or req["total"])
+            total = req["total"] if req["kind"] in ("combination", "currency", "locale") else (len(wanted) or req["total"])
             ok = hit == len(wanted)
             if not ok:
                 lost = [s for s, v in zip(req["shown"], wanted) if v not in used]
@@ -620,17 +661,19 @@ DEFAULT_CURRENCIES = [
 ]
 
 
-def currency_set() -> list[dict]:
-    """The currencies every currency dropdown cycles through. CURRENCY_SET in .env may list codes ("INR,USD,EUR");
-    names and symbols of known codes come from the default set."""
+def _currency_record(code: str) -> dict:
+    name, symbol = locale_rules.CURRENCIES.get(code, (code, code))[:2]
+    return {"code": code, "name": name, "symbol": symbol}
+
+
+def currency_set(own: str | None = None) -> list[dict]:
+    """The records of the currency master. CURRENCY_SET in .env may list codes ("INR,USD,EUR"). The profile's own
+    currency (`own`) is always part of the set and comes first."""
     raw = (os.getenv("CURRENCY_SET") or "").strip()
-    if not raw:
-        return list(DEFAULT_CURRENCIES)
-    known = {c["code"]: c for c in DEFAULT_CURRENCIES}
-    out = []
-    for code in [c.strip().upper() for c in raw.split(",") if c.strip()]:
-        out.append(known.get(code, {"code": code, "name": code, "symbol": code}))
-    return out or list(DEFAULT_CURRENCIES)
+    codes = [c.strip().upper() for c in raw.split(",") if c.strip()] or [c["code"] for c in DEFAULT_CURRENCIES]
+    if own:
+        codes = [own] + [c for c in codes if c != own]
+    return [_currency_record(c) for c in codes]
 
 
 def fill_seed_fields(rows: list[dict], fields: list[dict], seed_rows: list[dict]) -> int:

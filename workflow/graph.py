@@ -53,7 +53,11 @@ async def identifier_dedup_node(state: dict) -> dict:
     rows = state.get("generated_rows") or []
     fields = state.get("generated_fields") or []
     before = {id(r): dict(r) for r in rows}
-    deduped = dedup_identifiers(rows, fields, state.get("existing_values"), skip_fields=set(state.get("entity_fields") or []))
+    skip = set(state.get("entity_fields") or [])
+    # a planned dropdown / link value (a CurrencyCode combobox) repeats on purpose: never renumber it
+    for assigned in (state.get("option_plan") or {}).get("assignments") or []:
+        skip.update(assigned)
+    deduped = dedup_identifiers(rows, fields, state.get("existing_values"), skip_fields=skip)
     renamed = sum(1 for r in deduped for k, v in r.items() if k in before.get(id(r), {}) and before[id(r)][k] != v)
     return {"generated_rows": deduped, "dedup_renamed": renamed}
 

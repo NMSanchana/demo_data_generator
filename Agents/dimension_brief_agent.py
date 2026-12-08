@@ -9,6 +9,9 @@ Why it exists: the data generator only used to know Industry and Geography. The 
 Now all of them do, each one weighed the same way. The brief is the one place where that reading happens, so every
 screen of the run is generated from the same understanding.
 
+Besides the prose, the brief carries "rules": currency, languages, country, name style and tax id formats as data.
+service/locale_rules.merge_rules() puts them under what the picks say directly (the picks always win).
+
 If the model call fails, a plain brief is built from the picks themselves, so generation never stops because of it.
 """
 import json
@@ -34,7 +37,30 @@ def _plain_brief(picks: list[dict]) -> dict:
         ],
         "shared_facts": [],
         "conflicts": [],
+        "rules": {},
         "source": "picks",
+    }
+
+
+def _clean_rules(raw) -> dict:
+    """The structured rules, keeping only well-formed values."""
+    raw = raw if isinstance(raw, dict) else {}
+
+    def text(key: str) -> str:
+        value = raw.get(key)
+        return value.strip() if isinstance(value, str) else ""
+
+    languages = raw.get("languages") if isinstance(raw.get("languages"), list) else []
+    tax_ids = raw.get("tax_ids") if isinstance(raw.get("tax_ids"), list) else []
+    return {
+        "currency": text("currency").upper(),
+        "country": text("country"),
+        "name_style": text("name_style")[:300],
+        "languages": [x.strip() for x in languages if isinstance(x, str) and x.strip()],
+        "tax_ids": [
+            {k: str(t.get(k) or "")[:80] for k in ("name", "format", "example")}
+            for t in tax_ids if isinstance(t, dict) and t.get("name")
+        ][:8],
     }
 
 
@@ -67,6 +93,7 @@ async def build_dimension_brief(profile_name: str, picks: list[dict], screens: l
         "guidance": [g for g in result["guidance"] if isinstance(g, dict)],
         "shared_facts": [str(x) for x in (result.get("shared_facts") or [])],
         "conflicts": [c for c in (result.get("conflicts") or []) if isinstance(c, (dict, str))],
+        "rules": _clean_rules(result.get("rules")),
         "source": "agent",
     }
     # a dimension the model left out still has to reach the generator: add it plainly

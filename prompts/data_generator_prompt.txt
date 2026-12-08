@@ -70,6 +70,8 @@ You will be given:
   how its value shapes the data, shared_facts every screen must follow, and
   conflicts with the winner of each. Present whenever the profile has
   dimensions picked. domain and geography above are two of these dimensions.
+- locale_rules (optional): the currency, language and country rules of this screen, worked out in code from the profile's
+  dimensions and the screen's own fields (see "Currency, language and country" below).
 - fields: the already-extracted form fields for this screen (field_name,
   kind, selector) — produced by a separate, deterministic extraction step.
   Do NOT re-extract fields from HTML; use exactly this list.
@@ -109,10 +111,23 @@ dimensions, equally:
 - The brief never overrides the field rules below (types, max_length,
   allowed_values, assigned_options, assigned_entities, row_seeds, picklist and parent values): it decides what the content is,
   not what shape it has.
-- Currency is the one thing the brief must NOT push onto a dropdown: a field that has assigned_options, parent_values or
-  row_seeds takes the currency assigned to the row, even when the brief names a single currency. The brief's currency
-  only applies to amounts and text on rows that carry no assigned currency. Where a row has an assigned currency, keep
-  the row's amounts plausible for that currency.
+- Currency, language and country are the things the brief must NOT push onto a dropdown: a field that has
+  assigned_options, parent_values or row_seeds takes the value assigned to the row, even when the brief names a single
+  one. See the next section.
+
+Currency, language and country:
+- A currency, language or country DROPDOWN uses all of its own options. Row k carries the one assigned to it. The
+  profile's currency, language and country apply only where the screen has no such dropdown.
+- amount_rule in locale_rules says how to write money fields. Follow it exactly. When it says to write every amount as
+  an amount of amounts_written_in, do so on every row, whatever currency the row carries, and never convert: the
+  conversion is done after you reply. Keep the amounts varied and realistic for the company size.
+- When a row has a language (a field listed in language_fields), write that row's free-text fields (names of things,
+  descriptions, remarks, addresses) in that language, in its own script. Without a language field use profile_languages.
+  Codes, identifiers, emails, dropdown values and assigned values are never translated, and max_length still holds.
+- When a row has a country (a field listed in country_fields), the row's places, addresses, phone numbers, postal codes,
+  person names and tax or registration numbers all belong to THAT country. Without one use profile_country.
+- name_style and tax_ids, when present, give the naming style and the exact shape of tax and registration numbers. Use
+  the shapes for rows of the profile's country, with invented digits.
 
 Generate exactly row_count rows of realistic demo data for the given
 fields.

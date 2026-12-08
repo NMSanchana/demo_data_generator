@@ -8,6 +8,9 @@ option / parent value each row must carry so that every option, every combinatio
 The agent supplies the judgement (which combinations are impossible). The counting (which rows, how many) is
 service/option_plan.py, because a language model miscounts at 100+ rows. If the model call fails the plan is still made,
 just without exclusions.
+
+It also notes how the screen's amounts follow each row's currency (service/locale_rules.py); the Option Reviewer converts
+them once the rows are final.
 """
 
 import json
@@ -15,7 +18,7 @@ import logging
 import os
 
 from Agents.data_generator_agent import _ask_llm_json, _load_prompt
-from service import option_plan
+from service import locale_rules, option_plan
 
 logger = logging.getLogger(__name__)
 
@@ -78,12 +81,16 @@ async def option_planner_node(state: dict) -> dict:
         seed=f"{state.get('module')}|{state.get('screen')}",
         existing_total=existing_total, seed_rows=seed_rows,
         volume_mode=volume_mode, case_floor=int(state.get("case_floor") or 0), case_text=state.get("case_text") or "",
+        preferred=locale_rules.preferred(state.get("profile_rules")),
     )
     plan["seeds"] = list(seed_rows) if seed_rows else None
     plan["self_parents"] = dict(self_parents)
+    plan["currency"] = locale_rules.screen_currency(
+        fields, state.get("profile_rules"), state.get("apm_type_hints"), state.get("currency_aliases"), seeds=plan["seeds"],
+    )
 
     nothing = (
-        not any(plan["assignments"]) and not seed_rows and not self_parents and not plan["raised_from"]
+        not any(plan["assignments"]) and not seed_rows and not self_parents and not plan["raised_from"] and not plan["currency"]
     )
     if nothing:
         # no option plan, but the row count is still the volume planner's (auto mode has no number of its own)

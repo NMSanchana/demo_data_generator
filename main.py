@@ -28,7 +28,7 @@ from service.apm_client import execute_save
 from service.apm_session import login_warnings
 from service import apm_auth, apm_targets
 from service import feature_resolver, relationship_planner, option_plan, volume_planner
-from service import consistency_check, entity_assign, entity_registry
+from service import consistency_check, entity_assign, entity_registry, locale_rules
 from service.postgres_client import init_pool, close_pool
 from service import profile_db, run_store, kms_catalog, job_store, stats_service, key_history, column_limits, unique_fields
 from service import apm_errors, field_types, learned_values
@@ -580,6 +580,17 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
         elif dimension_brief:
             log.warning("Could not interpret the dimensions with the model; the picks are passed to every screen as they are.")
 
+    # The same dimensions as plain rules: currency, languages, country, size. What the picks say wins over the model.
+    profile_rules = locale_rules.merge_rules(
+        locale_rules.profile_rules([d.model_dump() for d in request.dimensions], raw_geography),
+        (dimension_brief or {}).get("rules"),
+    )
+    if locale_rules.summary(profile_rules):
+        log.info(
+            "Dimension rules: " + locale_rules.summary(profile_rules) + ". A currency, language or country dropdown still "
+            "uses all of its own options."
+        )
+
     # Phase 2: entity-assignment consistency, grouped per resolved module
     # (same picklist-consistency goal as before -- a feature's picklists
     # should agree with other features resolved into the same module).
@@ -683,19 +694,30 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
             await volume_planner.screen_hint(ctx.get("screen_id"))
             if volume_planner.effective_mode(asked_rows, request.volume_mode) == "auto" else {}
         )
+        if volume_planner.effective_mode(asked_rows, request.volume_mode) == "auto":
+            size_floor, size_text = locale_rules.size_floor(profile_rules, volume_planner.auto_floor())
+            if size_floor > vol_hint.get("case_floor", 0):
+                vol_hint = {**vol_hint, "case_floor": size_floor, "case_text": size_text}
 
         # Option planning inputs: hierarchy fields that point at this same screen, and the fixed currency set when this
         # screen IS the currency master (every currency dropdown then cycles through all of them).
         self_parents = relationship_planner.self_parent_fields(ctx["fields"], ctx.get("screen_id") or "", owners) if owners else {}
         cur_owner = owners.get(option_plan.currency_table()) if owners else None
         sid_up = _up(ctx.get("screen_id"))
-        seed_rows = option_plan.currency_set() if (sid_up and (sid_up == cur_owner or sid_up == "ADMIN_CURRENCY") and not existing.get("existing_rows")) else None
+        seed_rows = option_plan.currency_set(profile_rules.get("currency")) if (sid_up and (sid_up == cur_owner or sid_up == "ADMIN_CURRENCY") and not existing.get("existing_rows")) else None
         vol = option_plan.plan_volume(
             ctx["fields"], parent_values, asked_rows,
             seed_count=len(seed_rows or []), existing_total=(existing.get("existing_total") or 0) if existing.get("existing_rows") else 0,
             volume_mode=request.volume_mode, case_floor=vol_hint.get("case_floor", 0), case_text=vol_hint.get("case_text", ""),
         )
         planned_rows = vol["rows"]
+
+        # Currency / language / country: dropdown values repeat on purpose, so they are never treated as used-up keys.
+        for items in locale_rules.locale_fields(ctx["fields"]).values():
+            for f in items:
+                if f["option_labels"] or f.get("fk_table"):
+                    (existing.get("existing_values") or {}).pop(f["field_name"], None)
+        aliases = locale_rules.currency_aliases((sources.get(cur_owner) or {}).get("rows") or []) if cur_owner else {}
 
         # Connected universe: which fields of this screen refer to a shared entity, and which record each row carries.
         entity_state: dict = {}
@@ -753,6 +775,8 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
             )
         log.info(f"Generating {planned_rows} row(s)" + (f" using {len(parent_values)} linked field(s)" if parent_values else "") + ".", sname)
         log.info(vol["reason"], sname)      # why this many rows (asked, raised for the combinations, or decided by Auto)
+        for line in locale_rules.screen_effects(ctx["fields"], profile_rules):
+            log.info(line, sname)
         screen_started = time.monotonic()
 
         initial_state = {
@@ -763,6 +787,8 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
             "geography": geography_for_next_screen,
             "geography_already_resolved": geography_resolved_yet,
             "dimension_brief": dimension_brief,
+            "profile_rules": profile_rules,
+            "currency_aliases": aliases,
             "row_count": asked_rows,
             "volume_mode": request.volume_mode,
             "case_floor": vol_hint.get("case_floor", 0),

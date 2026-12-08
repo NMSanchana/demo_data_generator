@@ -358,6 +358,8 @@ class PlanPreviewRequest(BaseModel):
     row_count: int | None = Field(None, ge=1, description="Default rows per screen (Auto when empty); a feature's own row_count overrides it")
     volume_mode: VolumeMode = Field("at_least", description="How row_count is read: at_least (a minimum, default), exact, or auto")
     auto_add_parents: bool = True
+    dimensions: list[DimensionPick] = Field(default_factory=list, description="The profile's dimension picks, to show what they change on each screen")
+    geography: str | None = None
 
 
 class PlanPreviewScreen(BaseModel):
@@ -373,6 +375,7 @@ class PlanPreviewScreen(BaseModel):
     rows_reason:     str = Field("", description="Why this many rows, e.g. 'You asked for 5; generating 12 so every combination appears (Status (3) x Type (4) = 12).'")
     rows_requested:  int | None = Field(None, description="The number the user asked for (None = Auto)")
     rows_estimated:  bool = Field(True, description="The row number is an estimate from the screen's feature catalog; the generator counts again with the real fields")
+    dimension_effects: list[str] = Field(default_factory=list, description="What the profile's dimensions change on this screen, e.g. 'Currency: all 8 currency options are used.'")
     text:            str = Field(..., description="One plain sentence, e.g. 'Customer: currently v2, 120 rows \u2192 will create v3'")
 
 

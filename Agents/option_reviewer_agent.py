@@ -15,7 +15,7 @@ import logging
 import os
 
 from Agents.data_generator_agent import regenerate_rows
-from service import option_plan
+from service import locale_rules, option_plan
 
 logger = logging.getLogger(__name__)
 
@@ -60,8 +60,25 @@ async def option_reviewer_node(state: dict) -> dict:
         fixed += option_plan.fill_seed_fields(rows, state.get("generated_fields") or [], plan["seeds"])
     linked = option_plan.fill_self_parents(rows, plan.get("self_parents") or {}, seed=f"{state.get('module')}|{state.get('screen')}")
 
+    # Last step, and only once: the model wrote the amounts in the profile's currency; size them for each row's currency.
+    currency_notes: list[str] = []
+    spec = plan.get("currency")
+    if spec:
+        converted, unknown, used = locale_rules.apply_currency(rows, spec)
+        if converted:
+            mix = ", ".join(f"{code} {n}" for code, n in sorted(used.items()))
+            currency_notes.append(
+                f"{converted} amount / rate value(s) were set for each row's own currency from {spec['base']} "
+                f"(approximate demo rates). Rows per currency: {mix}."
+            )
+        if unknown:
+            currency_notes.append(
+                f"Amounts of rows with these currencies stay in {spec['base']}, because the currency was not recognised: "
+                f"{', '.join(unknown[:6])}."
+            )
+
     final = option_plan.audit(rows, plan)
-    notes = option_plan.coverage_notes(plan, final, len(rows))
+    notes = option_plan.coverage_notes(plan, final, len(rows)) + currency_notes
     if len(rows) < plan["row_count"]:
         notes.append(f"Only {len(rows)} of the {plan['row_count']} planned rows were produced, so some options may be missing.")
     if fixed:

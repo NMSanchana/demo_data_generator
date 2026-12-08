@@ -7,7 +7,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from Agents.llm import get_client, get_model
-from service import entity_assign
+from service import entity_assign, locale_rules
 
 load_dotenv()
 
@@ -118,6 +118,46 @@ async def build_entity_assignment_map(
     return {k: v for k, v in pools.items() if isinstance(v, list) and v}
 
 
+def _locale_block(state: dict, fields: list[dict]) -> list[str]:
+    """The currency / language / country rules for this screen (empty when the profile and screen have none)."""
+    rules = state.get("profile_rules") or {}
+    found = locale_rules.locale_fields(fields)
+    row_money, base_money = locale_rules.money_fields(fields, state.get("apm_type_hints"))
+    spec = (state.get("option_plan") or {}).get("currency")
+    base = rules.get("currency")
+
+    block: dict = {}
+    if base:
+        block["profile_currency"] = base
+    if rules.get("languages"):
+        block["profile_languages"] = rules["languages"]
+    if rules.get("country"):
+        block["profile_country"] = rules["country"]
+    if rules.get("name_style"):
+        block["name_style"] = rules["name_style"]
+    if rules.get("tax_ids"):
+        block["tax_ids"] = rules["tax_ids"]
+    for tag, items in found.items():
+        block[f"{tag}_fields"] = [f["field_name"] for f in items]
+    if row_money or base_money:
+        block["money_fields"] = row_money + base_money
+        if spec and spec.get("money"):
+            block["amounts_written_in"] = base
+            block["amount_rule"] = (
+                f"Write EVERY money field of EVERY row as a {base} amount, even when the row's currency is different. The "
+                "system converts it to the row's currency afterwards, so never convert it yourself. Do not write amounts "
+                "inside text fields."
+            )
+        elif "currency" in found:
+            block["amount_rule"] = "Size every money field for the row's own currency."
+        elif base:
+            block["amounts_written_in"] = base
+            block["amount_rule"] = f"This screen has no currency dropdown: every money field is a {base} amount."
+    if not block:
+        return []
+    return ["", "locale_rules (currency, language and country of this screen; follow them exactly):", json.dumps(block, default=str)]
+
+
 def _build_user_message(state: dict) -> str:
     row_count = state.get("row_count") or DEFAULT_ROW_COUNT
     fields = state.get("generated_fields") or []
@@ -150,6 +190,8 @@ def _build_user_message(state: dict) -> str:
             "disagree follow the winner named in conflicts):"
         )
         parts.append(json.dumps(brief, default=str))
+
+    parts.extend(_locale_block(state, fields))
 
     apm_type_hints = state.get("apm_type_hints") or {}
     if apm_type_hints:

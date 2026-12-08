@@ -12,19 +12,33 @@ reads each screen's current version from the profile's own database (service/run
 How many rows each screen gets, and why, comes from service/volume_planner.py (the same rules the generator uses). Here
 it is an ESTIMATE worked out from the screen's feature catalog (service/screen_features.py): the generator counts again
 with the real fields, so a number can differ a little.
+
+What the profile's dimensions change on each screen (currency, language, country) comes from service/locale_rules.py, read
+from the screen's KMS fields. A screen KMS has no fields for simply shows none.
 """
 
 import asyncio
 import logging
 
 from models import PlanNotice, PlanPreviewRequest, PlanPreviewResponse, PlanPreviewScreen
-from service import kms_catalog, relationship_planner, run_store, volume_planner
+from service import feature_resolver, kms_catalog, locale_rules, relationship_planner, run_store, volume_planner
+from tools.schema_parser import classify_fields
 
 logger = logging.getLogger(__name__)
 
 
 def _rows(n: int) -> str:
     return f"{n} row" + ("" if n == 1 else "s")
+
+
+async def _effects(screen_id: str, rules: dict) -> list[str]:
+    try:
+        mapping = await feature_resolver.resolve_feature_screen(screen_id)
+        kms_fields = mapping.get("kms_fields") if mapping.get("ok") else None
+        return locale_rules.screen_effects(classify_fields(kms_fields), rules) if kms_fields else []
+    except Exception as e:  # noqa: BLE001 -- the preview must never fail because of this extra
+        logger.warning("plan_preview: dimension effects of %s not available (%s)", screen_id, e)
+        return []
 
 
 async def build_preview(req: PlanPreviewRequest) -> PlanPreviewResponse:
@@ -52,15 +66,21 @@ async def build_preview(req: PlanPreviewRequest) -> PlanPreviewResponse:
     # what each screen of the run has right now (next version number included)
     states = await run_store.get_screen_current_state(req.profile_id, list(plan["order"]) + sorted(reused_ids))
 
+    rules = locale_rules.profile_rules([d.model_dump() for d in req.dimensions], req.geography)
+    size_floor, size_text = locale_rules.size_floor(rules, volume_planner.auto_floor())
+
     # rows per screen and the reason, all screens at once (each reads the cached feature catalog)
     async def _volume(sid: str) -> dict:
         state = states.get(sid)
         is_added = sid in added
         asked = volume_planner.parent_rows(req.row_count) if is_added else selected.get(sid)
         existing = (state["row_count"] if state else 0) if (req.mode == "add" and state and not is_added) else 0
-        return await volume_planner.preview(sid, requested=asked, mode=req.volume_mode, existing_total=existing)
+        return await volume_planner.preview(
+            sid, requested=asked, mode=req.volume_mode, existing_total=existing, size_floor=size_floor, size_text=size_text,
+        )
 
     volumes = dict(zip(plan["order"], await asyncio.gather(*[_volume(sid) for sid in plan["order"]])))
+    effects = dict(zip(plan["order"], await asyncio.gather(*[_effects(sid, rules) for sid in plan["order"]])))
 
     screens: list[PlanPreviewScreen] = []
     for sid in plan["order"]:
@@ -89,6 +109,7 @@ async def build_preview(req: PlanPreviewRequest) -> PlanPreviewResponse:
             target_version=target, rows_to_add=rows, rows_after=after, text=text,
             rows_reason=vol["reason"],
             rows_requested=vol["requested"], rows_estimated=True,
+            dimension_effects=effects[sid],
         ))
 
     for sid in sorted(reused_ids, key=lambda s: names.get(s, s)):

@@ -33,9 +33,17 @@ Your job:
    which one wins. The one with the lower priority number wins; say what is
    kept from the other.
 5. Never use real company or brand names.
-6. A dimension about currency (for example Language & Currency) sets the currency of amounts and text only. A dropdown
-   that lists currencies, or a field linked to the currency master, is filled from the real list of currencies and may
-   show every currency. Never say that such a dropdown must use only one currency.
+6. A dimension about currency, language or country sets amounts and text only where a screen has no dropdown for it. A
+   currency, language or country dropdown (or a field linked to such a master) uses ALL of its own options. Never say
+   that such a dropdown must use only one value.
+7. Also give the facts as data in "rules":
+   - currency: the ISO 4217 code of the demo's own currency (for example "INR")
+   - country: the one main country, in English (for example "India"), even when the geography is a city or locality
+   - languages: the languages of names and text, main one first, in English (for example ["English", "Tamil"])
+   - name_style: one sentence on how people, companies and places are named
+   - tax_ids: the tax and registration numbers used there, each with its name, its shape and one INVENTED example
+     (A = letter, 9 = digit in the shape). Only ones you are sure of; [] otherwise.
+   Use an empty string or empty list when the dimensions do not imply a value.
 
 Respond with ONLY valid JSON, no prose, no markdown fences, in exactly this
 shape:
@@ -46,6 +54,8 @@ shape:
      "shapes_data_by": "<how this value shapes the data>"}
   ],
   "shared_facts": ["<fact every screen must follow>", "..."],
+  "rules": {"currency": "<ISO code>", "country": "<country>", "languages": ["<language>"], "name_style": "<sentence>",
+            "tax_ids": [{"name": "<number's name>", "format": "<shape>", "example": "<invented example>"}]},
   "conflicts": [
     {"between": ["<dimension A>", "<dimension B>"], "winner": "<dimension name>", "resolution": "<what is used>"}
   ]

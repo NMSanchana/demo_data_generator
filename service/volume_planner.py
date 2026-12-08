@@ -158,7 +158,7 @@ _N_OPTIONS = re.compile(r"(\d+)\s+options?")
 def estimate_from_features(features: list[dict]) -> dict:
     """{combo_need, combo_text, currency_need, case_floor, case_text} read from a screen's feature list.
     An estimate: the generator counts again with the real fields (and without dropdowns that point at other screens)."""
-    from service import option_plan  # lazy: option_plan imports this module
+    from service import locale_rules, option_plan  # lazy: option_plan imports this module
 
     combo_need, combo_text, currency_need = 0, "", 0
     case_floor, case_text = 0, ""
@@ -176,8 +176,10 @@ def estimate_from_features(features: list[dict]) -> dict:
                 top = sorted(counts, reverse=True)
                 combo_need = (top[0] * top[1]) if len(top) >= 2 else limit
                 combo_text = f"every pair of options of {len(counts)} dropdowns"
-        elif kind == "currency_variants":
-            currency_need = max(currency_need, int(f.get("optionsTotal") or 0))
+        elif kind in ("currency_variants", "language_variants"):
+            total = int(f.get("optionsTotal") or 0)
+            if total <= locale_rules.all_options_max():
+                currency_need = max(currency_need, total)
         if kind in CASE_FLOORS and CASE_FLOORS[kind] > case_floor:
             case_floor = CASE_FLOORS[kind]
             case_text = (f.get("title") or kind).strip()
@@ -199,13 +201,17 @@ async def screen_hint(screen_id: str | None) -> dict:
         return empty
 
 
-async def preview(screen_id: str, *, requested: int | None, mode: str | None, existing_total: int = 0) -> dict:
+async def preview(screen_id: str, *, requested: int | None, mode: str | None, existing_total: int = 0,
+                  size_floor: int = 0, size_text: str = "") -> dict:
     """What the plan preview shows for one screen: decide() on the feature estimate, marked as an estimate."""
     h = await screen_hint(screen_id)
     eff = effective_mode(requested, mode)
+    floor, text = h["case_floor"], h["case_text"]
+    if size_floor > floor:                       # company size (service/locale_rules.py)
+        floor, text = size_floor, size_text
     plan = decide(
         requested=requested, mode=mode, combo_need=h["combo_need"], combo_text=h["combo_text"], currency_need=h["currency_need"],
-        case_floor=h["case_floor"] if eff == "auto" else 0, case_text=h["case_text"], existing_total=existing_total,
+        case_floor=floor if eff == "auto" else 0, case_text=text, existing_total=existing_total,
     )
     plan["estimated"] = True
     return plan
