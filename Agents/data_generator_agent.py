@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -207,6 +208,18 @@ def _build_user_message(state: dict) -> str:
         )
         parts.append(json.dumps(relevant_pools))
 
+    row_total = state.get("row_total") or 0
+    if row_total > row_count:
+        first = (state.get("row_offset") or 0) + 1
+        parts.append("")
+        parts.append(
+            f"row_position (this reply holds rows {first} to {first + row_count - 1} of {row_total} for this screen. Other replies "
+            "for the other rows are written at the same time, so when a code or number is a running sequence, row k of the whole "
+            "screen gets the k-th number of the sequence (continuing after used_values when listed). Never restart at 1 in a later "
+            "reply. Names, codes and other unique values must differ from every other row of the screen):"
+        )
+        parts.append(json.dumps({"first_row": first, "last_row": first + row_count - 1, "total_rows": row_total}))
+
     existing_rows = state.get("existing_rows") or []
     if existing_rows:
         parts.append("")
@@ -297,6 +310,11 @@ def _prompt_fields(fields: list[dict], plan: dict | None) -> list[dict]:
     return out
 
 
+def _concurrency() -> int:
+    """Batches written at the same time for ONE screen (GENERATION_CONCURRENCY, default 4). 1 = one after another."""
+    return _env_int("GENERATION_CONCURRENCY", 4)
+
+
 def _rows_per_call() -> int:
     """Rows asked for in ONE LLM call. A single call for many rows x many fields can exceed the
     model's output limit and come back cut off (broken JSON), so big requests are split."""
@@ -306,6 +324,15 @@ def _rows_per_call() -> int:
         return 5
 
 
+async def _one_batch(system_prompt: str, batch_state: dict) -> dict:
+    """One LLM call for one batch. A failed call is tried once more before the batch counts as failed."""
+    result = await _ask_llm_json(system_prompt, _build_user_message(batch_state), temperature=0.8)
+    if "error" in result:
+        logger.warning("generate_rows: batch failed (%s), trying once more", result["error"])
+        result = await _ask_llm_json(system_prompt, _build_user_message(batch_state), temperature=0.8)
+    return result
+
+
 async def generate_rows(
     state: dict,
     total: int,
@@ -313,7 +340,13 @@ async def generate_rows(
     seeds: list[dict | None] | None = None,
     other_rows: list[dict] | None = None,
 ) -> tuple[list[dict], list[int], str | None, str | None]:
-    """Generate `total` rows in batches of ROWS_PER_LLM_CALL.
+    """Generate `total` rows in batches of ROWS_PER_LLM_CALL, several batches at a time (GENERATION_CONCURRENCY).
+
+    The first batch runs alone: it resolves the typed place and sets the style of the identifiers. The rest run in waves.
+    Every wave is shown all identifiers the earlier waves produced; batches of the same wave are told their row position
+    so numbered codes do not clash, and identifier_dedup (the safety net after generation) renames any that still do.
+    A wave is read in order; at the first short or failed batch the rest of that wave is dropped and the next wave starts
+    from the rows really made, so row k always carries assignment k.
 
     assignments[k] / seeds[k] belong to row k of this call (the option values and master record that row must carry).
     other_rows are rows of the same screen that already exist elsewhere (when only some rows are redone), so identifiers
@@ -329,43 +362,68 @@ async def generate_rows(
     rows: list[dict] = []
     batches: list[int] = []
     resolved_geography = None
-    batch_state = dict(state)
-    batch_state.pop("assigned_options", None)
-    batch_state.pop("row_seeds", None)
+    base_state = dict(state)
+    base_state.pop("assigned_options", None)
+    base_state.pop("row_seeds", None)
 
-    while len(rows) < total:
-        want = min(per_call, total - len(rows))
-        batch_state["row_count"] = want
-        batch_state["assigned_options"] = assignments[len(rows):len(rows) + want]
-        batch_state["row_seeds"] = seeds[len(rows):len(rows) + want]
+    def make_state(start: int, want: int) -> dict:
+        st = dict(base_state)
+        st["row_count"] = want
+        st["assigned_options"] = assignments[start:start + want]
+        st["row_seeds"] = seeds[start:start + want]
+        st["row_offset"] = start
+        st["row_total"] = total
         known = list(other_rows or []) + rows
         if known:
             seen = {n: [str(r[n]) for r in known if r.get(n) is not None] for n in id_like}
-            batch_state["already_generated"] = {n: v for n, v in seen.items() if v}
+            st["already_generated"] = {n: v for n, v in seen.items() if v}
+        return st
 
-        result = await _ask_llm_json(system_prompt, _build_user_message(batch_state), temperature=0.8)
-
-        if "error" in result:
-            if rows:
-                logger.warning("generate_rows: a later batch failed (%s) -- keeping the %d row(s) already generated", result["error"], len(rows))
+    while len(rows) < total:
+        first_batch = not rows and not batches
+        n_batches = 1 if first_batch else min(_concurrency(), -(-(total - len(rows)) // per_call))
+        plans: list[tuple[int, int]] = []
+        pos = len(rows)
+        for _ in range(n_batches):
+            want = min(per_call, total - pos)
+            if want <= 0:
                 break
-            return [], batches, None, result["error"]
+            plans.append((pos, want))
+            pos += want
+        states = [make_state(st, w) for st, w in plans]
+        if resolved_geography is not None:
+            for st in states:
+                st["geography"] = resolved_geography
+                st["geography_already_resolved"] = True
 
-        batch = [r for r in (result.get("rows") or []) if isinstance(r, dict)]
-        if not batch:
-            if rows:
+        results = await asyncio.gather(*[_one_batch(system_prompt, st) for st in states])
+
+        stopped = False
+        for (start, want), result in zip(plans, results):
+            if "error" in result:
+                if rows:
+                    logger.warning("generate_rows: a batch failed (%s) -- keeping the %d row(s) already generated", result["error"], len(rows))
+                    stopped = True
+                    break
+                return [], batches, None, result["error"]
+            batch = [r for r in (result.get("rows") or []) if isinstance(r, dict)][:want]
+            if not batch:
+                if rows:
+                    stopped = True
+                    break
+                return [], batches, None, "Agent returned no rows."
+            rows.extend(batch)
+            batches.append(len(batch))
+            logger.info("generate_rows: batch of %d done (%d/%d rows)", len(batch), len(rows), total)
+
+            # The first batch resolves the typed place; later batches reuse it unchanged.
+            if state.get("geography") and resolved_geography is None:
+                resolved_geography = result.get("resolved_geography") or state["geography"]
+            if len(batch) < want:      # short batch: the rows after it no longer line up with their assignments
                 break
-            return [], batches, None, "Agent returned no rows."
 
-        rows.extend(batch[:want])
-        batches.append(len(batch[:want]))
-        logger.info("generate_rows: batch of %d done (%d/%d rows)", len(batch[:want]), len(rows), total)
-
-        # The first batch resolves the typed place; later batches reuse it unchanged.
-        if state.get("geography") and resolved_geography is None:
-            resolved_geography = result.get("resolved_geography") or state["geography"]
-            batch_state["geography"] = resolved_geography
-            batch_state["geography_already_resolved"] = True
+        if stopped:
+            break                       # (a short batch just ends the wave early: the next wave starts from the rows really made)
 
     return rows, batches, resolved_geography, None
 

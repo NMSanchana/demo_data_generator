@@ -14,7 +14,7 @@ import json
 import logging
 import os
 
-from Agents.data_generator_agent import DEFAULT_ROW_COUNT, _ask_llm_json, _load_prompt
+from Agents.data_generator_agent import _ask_llm_json, _load_prompt
 from service import option_plan
 
 logger = logging.getLogger(__name__)
@@ -61,7 +61,8 @@ async def _ask_exclusions(state: dict, combination: list[dict]) -> list[dict]:
 async def option_planner_node(state: dict) -> dict:
     fields = state.get("generated_fields") or []
     parent_values = state.get("parent_values") or {}
-    requested = state.get("row_count") or DEFAULT_ROW_COUNT
+    requested = state.get("row_count") or None      # None = the user gave no number: the volume planner decides (auto)
+    volume_mode = state.get("volume_mode") or "at_least"
     seed_rows = state.get("seed_rows") or None
     existing_total = (state.get("existing_total") or 0) if state.get("existing_rows") else 0
     self_parents = state.get("self_parent_fields") or {}
@@ -76,6 +77,7 @@ async def option_planner_node(state: dict) -> dict:
         requested=requested, exclude=exclude,
         seed=f"{state.get('module')}|{state.get('screen')}",
         existing_total=existing_total, seed_rows=seed_rows,
+        volume_mode=volume_mode, case_floor=int(state.get("case_floor") or 0), case_text=state.get("case_text") or "",
     )
     plan["seeds"] = list(seed_rows) if seed_rows else None
     plan["self_parents"] = dict(self_parents)
@@ -84,10 +86,11 @@ async def option_planner_node(state: dict) -> dict:
         not any(plan["assignments"]) and not seed_rows and not self_parents and not plan["raised_from"]
     )
     if nothing:
-        return {"option_plan": None}
+        # no option plan, but the row count is still the volume planner's (auto mode has no number of its own)
+        return {"option_plan": None, "row_count": plan["row_count"], "volume": plan["volume"]}
 
     logger.info(
-        "option_planner: %s -> %d row(s) (requested %d), mode=%s, %d combination field(s)",
-        state.get("screen"), plan["row_count"], requested, plan["mode"], len(plan["combination_fields"]),
+        "option_planner: %s -> %d row(s) (requested %s, %s), mode=%s, %d combination field(s)",
+        state.get("screen"), plan["row_count"], requested or "auto", plan["volume"]["mode"], plan["mode"], len(plan["combination_fields"]),
     )
-    return {"option_plan": plan, "row_count": plan["row_count"], "review_round": 0}
+    return {"option_plan": plan, "row_count": plan["row_count"], "volume": plan["volume"], "review_round": 0}

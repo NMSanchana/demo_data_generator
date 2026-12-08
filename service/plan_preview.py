@@ -8,17 +8,19 @@
 
 It follows the same relationship plan as /plan (parents first, missing parents added, stored parents reused) and
 reads each screen's current version from the profile's own database (service/run_store.py).
+
+How many rows each screen gets, and why, comes from service/volume_planner.py (the same rules the generator uses). Here
+it is an ESTIMATE worked out from the screen's feature catalog (service/screen_features.py): the generator counts again
+with the real fields, so a number can differ a little.
 """
 
+import asyncio
 import logging
 
 from models import PlanNotice, PlanPreviewRequest, PlanPreviewResponse, PlanPreviewScreen
-from service import kms_catalog, relationship_planner, run_store
+from service import kms_catalog, relationship_planner, run_store, volume_planner
 
 logger = logging.getLogger(__name__)
-
-DEFAULT_ROWS = 20          # same default the generator uses when no row count is given
-PARENT_ROWS_CAP = 20       # an auto-added parent never gets more rows than this (see main.py)
 
 
 def _rows(n: int) -> str:
@@ -26,9 +28,8 @@ def _rows(n: int) -> str:
 
 
 async def build_preview(req: PlanPreviewRequest) -> PlanPreviewResponse:
-    default_rows = req.row_count or DEFAULT_ROWS
     unresolved: list[str] = []
-    selected: dict[str, int] = {}        # SCREEN_ID -> rows asked for
+    selected: dict[str, int | None] = {}        # SCREEN_ID -> rows asked for (None = Auto)
     for feat in req.features:
         for template in feat.data_templates:
             hit = await kms_catalog.lookup_screen(template)
@@ -36,7 +37,7 @@ async def build_preview(req: PlanPreviewRequest) -> PlanPreviewResponse:
                 unresolved.append(template)
                 continue
             sid = str(hit["screen_id"]).upper()
-            selected.setdefault(sid, feat.row_count or default_rows)
+            selected.setdefault(sid, feat.row_count or req.row_count or None)
     if not selected:
         return PlanPreviewResponse(mode=req.mode, unresolved=unresolved)
 
@@ -51,6 +52,16 @@ async def build_preview(req: PlanPreviewRequest) -> PlanPreviewResponse:
     # what each screen of the run has right now (next version number included)
     states = await run_store.get_screen_current_state(req.profile_id, list(plan["order"]) + sorted(reused_ids))
 
+    # rows per screen and the reason, all screens at once (each reads the cached feature catalog)
+    async def _volume(sid: str) -> dict:
+        state = states.get(sid)
+        is_added = sid in added
+        asked = volume_planner.parent_rows(req.row_count) if is_added else selected.get(sid)
+        existing = (state["row_count"] if state else 0) if (req.mode == "add" and state and not is_added) else 0
+        return await volume_planner.preview(sid, requested=asked, mode=req.volume_mode, existing_total=existing)
+
+    volumes = dict(zip(plan["order"], await asyncio.gather(*[_volume(sid) for sid in plan["order"]])))
+
     screens: list[PlanPreviewScreen] = []
     for sid in plan["order"]:
         name = names.get(sid, sid)
@@ -58,7 +69,8 @@ async def build_preview(req: PlanPreviewRequest) -> PlanPreviewResponse:
         cur_v = state["version_no"] if state else None
         cur_rows = state["row_count"] if state else 0
         is_added = sid in added
-        rows = min(default_rows, PARENT_ROWS_CAP) if is_added else selected.get(sid, default_rows)
+        vol = volumes[sid]
+        rows = vol["rows"]
 
         if req.mode == "add" and state and not is_added:
             action, target = "add_rows", cur_v
@@ -75,6 +87,8 @@ async def build_preview(req: PlanPreviewRequest) -> PlanPreviewResponse:
         screens.append(PlanPreviewScreen(
             screen_id=sid, name=name, auto_added=is_added, action=action, current_version=cur_v, current_rows=cur_rows,
             target_version=target, rows_to_add=rows, rows_after=after, text=text,
+            rows_reason=vol["reason"],
+            rows_requested=vol["requested"], rows_estimated=True,
         ))
 
     for sid in sorted(reused_ids, key=lambda s: names.get(s, s)):

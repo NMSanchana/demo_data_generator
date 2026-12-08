@@ -18,7 +18,11 @@ class GeneratorState(TypedDict, total=False):
                                       # True for every later screen in the same
                                       # request (geography is already a resolved place,
                                       # reuse it as-is instead of re-resolving)
-    row_count: int | None
+    row_count: int | None            # rows asked for; None = Auto (the Option Planner sets the final number)
+    volume_mode: str                 # "at_least" (default) | "auto" | "exact": how row_count is read (service/volume_planner.py)
+    case_floor: int                  # auto mode: extra floor from the screen's feature catalog (hierarchy, name styles)
+    case_text: str
+    volume: dict                     # the volume decision {rows, requested, mode, need, reason, ...}, set by the Option Planner
 
     # The profile's dimensions, read once per request by Agents/dimension_brief_agent.py: what every pick means for the
     # data, the facts the picks agree on and which pick wins a disagreement. None when the profile has no picks.

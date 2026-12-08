@@ -29,6 +29,12 @@ from pydantic import BaseModel, Field, model_validator
 #   add     -> adds the new rows to each screen's CURRENT version (no new version number); a screen with no data yet gets v1
 GenerationMode = Literal["full", "partial", "add"]
 
+# How the row count is read (service/volume_planner.py). No row count at all always means "auto".
+#   at_least  the number is a minimum: more rows are generated when the dropdown combinations need them (default)
+#   auto      the agent decides the volume from the screen's combinations
+#   exact     exactly that many rows; if the combinations need more, the most representative ones are chosen
+VolumeMode = Literal["at_least", "auto", "exact"]
+
 
 class ProfileMeta(BaseModel):
     """
@@ -75,7 +81,7 @@ class ResolvedFeature(BaseModel):
                      "happens (KMS first, then a manual mapping, until KMS "
                      "has real data)."
     )
-    row_count: int | None = Field(None, ge=1, le=100, description="Overrides the request-level row_count for every screen under this feature")
+    row_count: int | None = Field(None, ge=1, description="Overrides the request-level row_count for every screen under this feature")
 
 
 class DimensionPick(BaseModel):
@@ -100,7 +106,8 @@ class GenerateRequest(BaseModel):
     subdomain: str | None = Field(None, description="Optional further specialisation, if the frontend's dimensions ever add one")
     geography: str | None = Field(None, description="Resolved from the profile's Geography dimension selection, e.g. 'India'")
     features:  list[ResolvedFeature] = Field(..., min_length=1)
-    row_count: int | None = Field(None, ge=1, le=100, description="Default rows per screen (default 20); a feature's own row_count overrides this")
+    row_count: int | None = Field(None, ge=1, description="Default rows per screen. Empty = Auto (the agent decides from the screen's combinations); a feature's own row_count overrides this")
+    volume_mode: VolumeMode = Field("at_least", description="How row_count is read: at_least (a minimum, default), exact, or auto. Without a row_count it is always auto")
     auto_add_parents: bool = Field(
         True, description="When a selected screen has a foreign key to a screen that is not selected (and has no stored data), "
                            "generate that parent screen first and use its values. False = leave it out; the child then gets invented values."
@@ -341,7 +348,8 @@ class PlanPreviewRequest(BaseModel):
     profile_id: str = Field(..., description="The profile whose stored data is looked at")
     mode: GenerationMode = Field("partial", description="full | partial (new version of each screen) or add (add rows to each screen's current version)")
     features: list[ResolvedFeature] = Field(..., min_length=1)
-    row_count: int | None = Field(None, ge=1, le=100, description="Default rows per screen (20 when empty); a feature's own row_count overrides it")
+    row_count: int | None = Field(None, ge=1, description="Default rows per screen (Auto when empty); a feature's own row_count overrides it")
+    volume_mode: VolumeMode = Field("at_least", description="How row_count is read: at_least (a minimum, default), exact, or auto")
     auto_add_parents: bool = True
 
 
@@ -355,6 +363,9 @@ class PlanPreviewScreen(BaseModel):
     target_version:  int | None = Field(None, description="The version that will be created, or added to (None for a reused screen)")
     rows_to_add:     int = 0
     rows_after:      int = 0
+    rows_reason:     str = Field("", description="Why this many rows, e.g. 'You asked for 5; generating 12 so every combination appears (Status (3) x Type (4) = 12).'")
+    rows_requested:  int | None = Field(None, description="The number the user asked for (None = Auto)")
+    rows_estimated:  bool = Field(True, description="The row number is an estimate from the screen's feature catalog; the generator counts again with the real fields")
     text:            str = Field(..., description="One plain sentence, e.g. 'Customer: currently v2, 120 rows \u2192 will create v3'")
 
 

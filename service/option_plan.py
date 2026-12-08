@@ -11,6 +11,8 @@ counting that a language model gets wrong at 100+ rows:
                        (or, above the safety limit, every pair of options) and every parent value is used
   audit / enforce      check the finished rows against that plan, and put right a cell the model still got wrong
   fill_self_parents    hierarchy fields that point at the same screen (Account Schedule -> Parent)
+  plan_volume          how many rows the screen gets and why (the decision itself is service/volume_planner.py)
+  representative_rows  when fewer rows than combinations are wanted (volume_mode "exact"): the most representative ones
 
 Nothing here calls the LLM, PIE, APM or the database.
 """
@@ -22,6 +24,8 @@ import os
 import random
 import re
 from typing import Any
+
+from service import volume_planner
 
 logger = logging.getLogger(__name__)
 
@@ -254,6 +258,53 @@ def build_combinations(combo_fields: list[dict], exclude: list[dict], seed: str)
     return rows, "pairwise", total, 0, {"pairs_total": pairs_total, "pairs_missed": missed}
 
 
+def representative_rows(combos: list[dict], combo_fields: list[dict], n: int, seed: str) -> list[dict]:
+    """The `n` rows of `combos` that show the most: first every option of every dropdown, then as many option PAIRS as
+    n rows allow. Not the first n rows: those would all share the first option of the first dropdown."""
+    if n >= len(combos) or not combo_fields:
+        return list(combos)
+    names = [cf["name"] for cf in combo_fields]
+    pool = list(combos)
+    rng = _rng(seed + "|representative")
+    rng.shuffle(pool)                                   # ties are broken by a seeded shuffle, never by position
+    if len(pool) > 3000:
+        pool = pool[:3000]
+
+    def singles(r: dict) -> set:
+        return {(k, norm_value(r.get(k))) for k in names}
+
+    def pairs(r: dict) -> set:
+        return {((a, norm_value(r.get(a))), (b, norm_value(r.get(b)))) for a, b in itertools.combinations(names, 2)}
+
+    info = [(r, singles(r), pairs(r)) for r in pool]
+    seen_s: set = set()
+    seen_p: set = set()
+    chosen: list[dict] = []
+    while len(chosen) < n and info:
+        best_i, best_score = 0, -1
+        for i, (_, s_, p_) in enumerate(info):
+            score = 1000 * len(s_ - seen_s) + len(p_ - seen_p)
+            if score > best_score:
+                best_i, best_score = i, score
+        r, s_, p_ = info.pop(best_i)
+        chosen.append(r)
+        seen_s |= s_
+        seen_p |= p_
+    return chosen
+
+
+def _combo_text(combo_fields: list[dict], rows: int, mode: str, possible: int) -> str:
+    """'Status (3) x Type (4) = 12' for the reason sentence."""
+    if not combo_fields:
+        return ""
+    if mode == "pairwise":
+        return f"every pair of options of {len(combo_fields)} dropdowns ({possible:.3g} possible combinations)"
+    parts = " x ".join(f"{_label(c)} ({len(c['options'])})" for c in combo_fields[:6])
+    if len(combo_fields) > 6:
+        parts += f" x {len(combo_fields) - 6} more"
+    return f"{parts} = {rows}"
+
+
 # ----------------------------------------------------------------------
 # The plan
 # ----------------------------------------------------------------------
@@ -279,37 +330,50 @@ def analyse(fields: list[dict], parent_values: dict[str, list] | None) -> dict:
     }
 
 
-def planned_row_count(fields: list[dict], parent_values: dict[str, list] | None, requested: int, exclude: list[dict] | None = None,
-                      seed_count: int = 0, existing_total: int = 0) -> int:
-    """How many rows the screen will have: the requested count, raised so every combination and every currency appears."""
-    if seed_count:
-        return seed_count
-    if existing_total:
-        return requested
+def plan_volume(fields: list[dict], parent_values: dict[str, list] | None, requested: int | None, exclude: list[dict] | None = None,
+                seed_count: int = 0, existing_total: int = 0, volume_mode: str = "at_least", case_floor: int = 0,
+                case_text: str = "") -> dict:
+    """How many rows the screen will have and why: volume_planner.decide() fed with this screen's real dropdowns.
+    The same numbers plan_assignments() uses, so the log, the job and the generator agree."""
     a = analyse(fields, parent_values)
-    combos, _, _, _, _ = build_combinations(a["combination"], exclude or [], "count")
-    need = len(combos)
+    combos, mode, possible, _, _ = build_combinations(a["combination"], exclude or [], "count")
+    need = len(combos) if a["combination"] else 0
     cur = currency_table()
-    for name, info in a["linked"].items():
+    cur_need = 0
+    for info in a["linked"].values():
         if info["table"] == cur:
-            need = max(need, len(info["values"]))
-    return max(requested, need)
+            cur_need = max(cur_need, len(info["values"]))
+    return volume_planner.decide(
+        requested=requested, mode=volume_mode, combo_need=need, combo_text=_combo_text(a["combination"], need, mode, possible),
+        currency_need=cur_need, case_floor=case_floor, case_text=case_text, seed_count=seed_count, existing_total=existing_total,
+        pairwise=(mode == "pairwise"),
+    )
+
+
+def planned_row_count(fields: list[dict], parent_values: dict[str, list] | None, requested: int | None, exclude: list[dict] | None = None,
+                      seed_count: int = 0, existing_total: int = 0, volume_mode: str = "at_least", case_floor: int = 0) -> int:
+    """How many rows the screen will have (see plan_volume for the reason)."""
+    return plan_volume(fields, parent_values, requested, exclude, seed_count, existing_total, volume_mode, case_floor)["rows"]
 
 
 def plan_assignments(
     fields: list[dict],
     parent_values: dict[str, list] | None,
     *,
-    requested: int,
+    requested: int | None,
     exclude: list[dict] | None = None,
     seed: str = "",
     existing_total: int = 0,
     seed_rows: list[dict] | None = None,
+    volume_mode: str = "at_least",
+    case_floor: int = 0,
+    case_text: str = "",
 ) -> dict:
     """Decide, for every row, which option / parent value each closed or linked field must carry.
 
     Returns {
-      "row_count":    final number of rows (raised when more are needed to show every combination / currency),
+      "row_count":    final number of rows (see service/volume_planner.py: a number asked for is a minimum unless volume_mode is "exact"),
+      "volume":       the volume decision: {rows, requested, mode, need, reason, raised_from, limited_from},
       "assignments":  [{field name: value}] one per row,
       "required":     {field name: {"kind", "label", "values": [norm values that must appear], "total": int}},
       "closed":       {field name: {"label", "options", "codes"}},
@@ -324,31 +388,42 @@ def plan_assignments(
     cur = currency_table()
 
     combos, mode, possible, excluded, pair_info = build_combinations(a["combination"], exclude or [], seed)
-    n_combo = len(combos)
+    n_all = len(combos)
 
-    need = n_combo
+    cur_need = 0
     for info in a["linked"].values():
         if info["table"] == cur:
-            need = max(need, len(info["values"]))
+            cur_need = max(cur_need, len(info["values"]))
 
-    start = 0
+    vol = volume_planner.decide(
+        requested=requested, mode=volume_mode,
+        combo_need=n_all if a["combination"] else 0, combo_text=_combo_text(a["combination"], n_all, mode, possible),
+        currency_need=cur_need, case_floor=case_floor, case_text=case_text,
+        seed_count=len(seed_rows or []), existing_total=existing_total, pairwise=(mode == "pairwise"),
+    )
+    rows_n = vol["rows"]
+    start = existing_total if vol["mode"] == "continue" else 0
     if seed_rows:
-        rows_n, mode = len(seed_rows), "seed"
-    elif existing_total:
-        rows_n, mode = requested, "continue"
-        start = existing_total
-    else:
-        rows_n = max(requested, need)
+        mode = "seed"
+    elif vol["mode"] == "continue":
+        mode = "continue"
+    elif vol["limited_from"] and rows_n < n_all:
+        combos = representative_rows(combos, a["combination"], rows_n, seed)
+    n_combo = len(combos)
 
     assignments: list[dict] = [{} for _ in range(rows_n)]
     required: dict[str, dict] = {}
 
     for i in range(rows_n):
-        combo = combos[(start + i) % n_combo]
+        combo = combos[(start + i) % n_combo] if n_combo else {}
         assignments[i].update(combo)
     for cf in a["combination"]:
-        required[cf["name"]] = {"kind": "combination", "label": labels[cf["name"]], "values": [norm_value(o) for o in cf["options"]],
-                                "shown": list(cf["options"]), "total": len(cf["options"])}
+        values = [norm_value(o) for o in cf["options"]]
+        if vol["limited_from"]:                         # fewer rows than combinations: only the options that fit must appear
+            used_opts = {norm_value(c.get(cf["name"])) for c in combos}
+            values = [v for v in values if v in used_opts]
+        required[cf["name"]] = {"kind": "combination", "label": labels[cf["name"]], "values": values,
+                                "shown": [o for o in cf["options"] if norm_value(o) in set(values)], "total": len(cf["options"])}
 
     for cf in a["single"]:
         for i in range(rows_n):
@@ -388,12 +463,14 @@ def plan_assignments(
         "closed": {c["name"]: c for c in closed_fields(fields)},
         "mode": mode,
         "combination_fields": [c["name"] for c in a["combination"]],
-        "combos": n_combo,
+        "combos": n_all,
+        "combos_used": n_combo,
         "possible": possible,
         "excluded": excluded,
         "pairs": pair_info,
-        "raised_from": requested if rows_n > requested else None,
+        "raised_from": vol["raised_from"],
         "requested": requested,
+        "volume": vol,
     }
 
 
@@ -419,7 +496,7 @@ def audit(rows: list[dict], plan: dict) -> dict:
         if req["kind"] in ("combination", "single", "currency", "checkbox"):
             wanted = req["values"]
             hit = sum(1 for v in wanted if v in used)
-            total = len(wanted) or req["total"]
+            total = req["total"] if req["kind"] == "combination" else (len(wanted) or req["total"])
             ok = hit == len(wanted)
             if not ok:
                 lost = [s for s, v in zip(req["shown"], wanted) if v not in used]
@@ -452,9 +529,12 @@ def enforce(rows: list[dict], plan: dict) -> int:
 def coverage_notes(plan: dict, report: dict, rows_n: int) -> list[str]:
     """The lines shown under the screen: row growth, mode, per-field coverage and anything not covered."""
     notes: list[str] = []
-    if plan.get("mode") == "seed":
+    vol = plan.get("volume") or {}
+    if vol.get("reason") and plan.get("mode") != "continue":
+        notes.append(vol["reason"])
+    elif plan.get("mode") == "seed":
         notes.append(f"Fixed master set: exactly {rows_n} rows, one per currency of the demo set.")
-    if plan.get("raised_from") and plan.get("mode") != "seed":
+    elif plan.get("raised_from"):
         names = [plan["required"][n]["label"] for n in plan.get("combination_fields", []) if n in plan["required"]]
         why = " x ".join(f"{plan['required'][n]['label']} ({plan['required'][n]['total']})" for n in plan.get("combination_fields", [])[:6])
         if any(c["kind"] == "currency" for c in report["coverage"]) and not names:
@@ -462,7 +542,9 @@ def coverage_notes(plan: dict, report: dict, rows_n: int) -> list[str]:
         what = "every option and as many option pairs as the limit allows appear" if plan.get("mode") == "pairwise" else "every option combination appears"
         notes.append(f"Rows raised from {plan['raised_from']} to {rows_n} so {what}" + (f": {why}." if why and plan.get("mode") != "pairwise" else "."))
     mode = plan.get("mode")
-    if mode == "full" and plan.get("combination_fields"):
+    if vol.get("limited_from") and plan.get("combination_fields"):
+        pass  # the volume reason above already says how much of the combinations these rows cover
+    elif mode == "full" and plan.get("combination_fields"):
         extra = f" ({plan['excluded']} impossible combination(s) left out)" if plan.get("excluded") else ""
         notes.append(f"All {plan['combos']} combinations of the option fields are present{extra}.")
     elif mode == "pairwise":

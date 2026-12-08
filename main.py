@@ -27,7 +27,7 @@ from workflow.graph import generator_graph
 from service.apm_client import execute_save
 from service.apm_session import login_warnings
 from service import apm_auth, apm_targets
-from service import feature_resolver, relationship_planner, option_plan
+from service import feature_resolver, relationship_planner, option_plan, volume_planner
 from service.postgres_client import init_pool, close_pool
 from service import profile_db, run_store, kms_catalog, job_store, stats_service, key_history, column_limits, unique_fields
 from service import apm_errors, field_types, learned_values
@@ -315,7 +315,7 @@ async def _plan_relationships(request: GenerateRequest, screen_contexts: list[di
             for l in plan["links"]:
                 if l["status"] in ("auto_added",) and l["parent"] in plan["auto_add"]:
                     needed_by.setdefault(l["parent"], []).append(plan["names"].get(l["child"], l["child"]))
-            parent_rows = min(request.row_count or 10, 20)
+            parent_rows = volume_planner.parent_rows(request.row_count)   # was min(rows, 20); now PARENT_ROWS_CAP (default 50)
             extra = [
                 ResolvedFeature(id=sid, name=plan["names"].get(sid, sid), data_templates=[sid], row_count=parent_rows)
                 for sid in plan["auto_add"]
@@ -652,8 +652,12 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
             notes = relationship_planner.child_notes(plan, ctx.get("screen_id") or "", rel["stored"]) + field_notes
 
         sname = ctx["screen_name"]
-        want_rows = feat.row_count or request.row_count or 20
+        asked_rows = feat.row_count or request.row_count or None       # None = Auto: the volume planner decides
         existing = await _existing_context(request, ctx)
+        vol_hint = (
+            await volume_planner.screen_hint(ctx.get("screen_id"))
+            if volume_planner.effective_mode(asked_rows, request.volume_mode) == "auto" else {}
+        )
 
         # Option planning inputs: hierarchy fields that point at this same screen, and the fixed currency set when this
         # screen IS the currency master (every currency dropdown then cycles through all of them).
@@ -661,10 +665,12 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
         cur_owner = owners.get(option_plan.currency_table()) if owners else None
         sid_up = _up(ctx.get("screen_id"))
         seed_rows = option_plan.currency_set() if (sid_up and (sid_up == cur_owner or sid_up == "ADMIN_CURRENCY") and not existing.get("existing_rows")) else None
-        planned_rows = option_plan.planned_row_count(
-            ctx["fields"], parent_values, want_rows,
+        vol = option_plan.plan_volume(
+            ctx["fields"], parent_values, asked_rows,
             seed_count=len(seed_rows or []), existing_total=(existing.get("existing_total") or 0) if existing.get("existing_rows") else 0,
+            volume_mode=request.volume_mode, case_floor=vol_hint.get("case_floor", 0), case_text=vol_hint.get("case_text", ""),
         )
+        planned_rows = vol["rows"]
         job.start_screen(key, planned_rows)
         for n in notes:
             log.info(n, sname)
@@ -684,8 +690,7 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
                 "they are not reused (new keys continue after them).", sname,
             )
         log.info(f"Generating {planned_rows} row(s)" + (f" using {len(parent_values)} linked field(s)" if parent_values else "") + ".", sname)
-        if planned_rows != want_rows and not seed_rows:
-            log.info(f"{want_rows} row(s) were requested; {planned_rows} are generated so every option combination appears.", sname)
+        log.info(vol["reason"], sname)      # why this many rows (asked, raised for the combinations, or decided by Auto)
         screen_started = time.monotonic()
 
         initial_state = {
@@ -696,7 +701,10 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
             "geography": geography_for_next_screen,
             "geography_already_resolved": geography_resolved_yet,
             "dimension_brief": dimension_brief,
-            "row_count": feat.row_count or request.row_count,
+            "row_count": asked_rows,
+            "volume_mode": request.volume_mode,
+            "case_floor": vol_hint.get("case_floor", 0),
+            "case_text": vol_hint.get("case_text", ""),
             "generated_fields": ctx["fields"],
             "apm_type_hints": apm_resolution.get("scalar_fields", {}) if apm_ready else {},
             "entity_assignment_map": entity_assignment_maps.get(ctx["module"], {}),
