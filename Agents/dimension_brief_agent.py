@@ -17,7 +17,7 @@ If the model call fails, a plain brief is built from the picks themselves, so ge
 import json
 import logging
 
-from Agents.data_generator_agent import _ask_llm_json, _load_prompt
+from Agents.data_generator_agent import _ask_llm_json_cached, _load_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -83,7 +83,11 @@ async def build_dimension_brief(profile_name: str, picks: list[dict], screens: l
         json.dumps((screens or [])[:40]),
     ])
 
-    result = await _ask_llm_json(_load_prompt("dimension_brief_prompt.txt"), message, temperature=0.3)
+    # the same profile, dimensions and screens give the same brief as last time: only a usable answer is remembered
+    result = await _ask_llm_json_cached(
+        "dimension_brief", _load_prompt("dimension_brief_prompt.txt"), message, temperature=0.3,
+        stage="Dimension brief", valid=lambda r: isinstance(r.get("guidance"), list) and bool(r["guidance"]),
+    )
     if "error" in result or not isinstance(result.get("guidance"), list) or not result["guidance"]:
         logger.warning("build_dimension_brief: using the plain brief (%s)", result.get("error", "no guidance returned"))
         return _plain_brief(picks)

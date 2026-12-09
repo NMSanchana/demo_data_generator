@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 
 from Agents import llm
 from Agents.llm import get_model
-from service import entity_assign, locale_rules
+from service import entity_assign, llm_cache, locale_rules
 
 load_dotenv()
 
@@ -97,11 +97,31 @@ async def _ask_llm_json(system_prompt: str, user_message: str, temperature: floa
             temperature=temperature,
             response_format={"type": "json_object"},
         )
-        text = response.choices[0].message.content or "{}"
+        choice = response.choices[0]
+        text = choice.message.content or "{}"
+        if getattr(choice, "finish_reason", None) == "length":
+            # The reply hit the model's output limit and is cut off in the middle. Asking again with the same message would
+            # be cut off at the same place, so the caller is told, and can ask for fewer rows instead.
+            return {"error": "The model's reply was cut off (output limit reached).", "truncated": True}
         return json.loads(text)
     except Exception as e:
         logger.warning("DataGeneratorAgent LLM call failed: %s", e)
         return {"error": str(e)}
+
+
+async def _ask_llm_json_cached(kind: str, system_prompt: str, user_message: str, temperature: float, stage: str | None = None, valid=None) -> dict:
+    """_ask_llm_json, but a question already answered (same model, same prompt, same message) is answered from
+    service/llm_cache.py instead of paying for the model again. `valid(result)` says whether an answer is worth remembering."""
+    stage = stage or llm.stage_of_module(sys._getframe(1).f_globals.get("__name__"))
+    key = llm_cache.make_key(kind, get_model(), system_prompt, user_message)
+    hit = llm_cache.get(key)
+    if hit is not None:
+        logger.info("llm_cache: %s answered from the cache (no tokens used)", kind)
+        return hit
+    result = await _ask_llm_json(system_prompt, user_message, temperature, stage=stage)
+    if "error" not in result and (valid is None or valid(result)):
+        llm_cache.put(key, result)
+    return result
 
 
 async def build_entity_assignment_map(
@@ -131,7 +151,12 @@ async def build_entity_assignment_map(
     parts.append(_j(picklist_field_names))
     user_message = "\n".join(parts)
 
-    result = await _ask_llm_json(system_prompt, user_message, temperature=0.7, stage="Entity pools")
+    # The same module, settings and dropdown fields give the same shared value lists as last time (also keeps the names the same
+    # from run to run).
+    result = await _ask_llm_json_cached(
+        "entity_pools", system_prompt, user_message, temperature=0.7, stage="Entity pools",
+        valid=lambda r: isinstance(r.get("pools"), dict) and any(isinstance(v, list) and v for v in r["pools"].values()),
+    )
     if "error" in result:
         logger.warning("build_entity_assignment_map: LLM call failed, screens will generate independently: %s", result["error"])
         return {}
@@ -401,19 +426,77 @@ def _concurrency() -> int:
     return _env_int("GENERATION_CONCURRENCY", 4)
 
 
-def _rows_per_call() -> int:
-    """Rows asked for in ONE LLM call. A single call for many rows x many fields can exceed the
-    model's output limit and come back cut off (broken JSON), so big requests are split."""
-    try:
-        return max(1, int(os.getenv("ROWS_PER_LLM_CALL", "5")))
-    except ValueError:
-        return 5
+# Rows asked for in ONE model call. A reply that is too long is cut off by the model's output limit (broken JSON, paid for and
+# useless), and the longer the reply the more the model loses track of each row's assigned values. So a call asks for at most
+# MAX_ROWS_PER_CALL rows, fewer when the screen has many fields (a row of 40 fields is much longer than a row of 8).
+MAX_ROWS_PER_CALL = 50
+MIN_ROWS_PER_CALL = 5
+OUTPUT_TOKEN_BUDGET = 10000      # of the ~16k output tokens the model allows, a reply is planned to use at most this many
+TOKENS_PER_FIELD = 12            # a short value with its key, quotes and separators
 
 
-async def _one_batch(system_prompt: str, batch_state: dict) -> dict:
-    """One LLM call for one batch. A failed call is tried once more before the batch counts as failed."""
+def _field_tokens(f: dict) -> int:
+    """Rough output tokens one value of this field takes in a row."""
+    ml = f.get("max_length")
+    if isinstance(ml, int) and not isinstance(ml, bool) and ml > 60:
+        return min(60, TOKENS_PER_FIELD + ml // 8)      # a long text field (description, address) takes more room
+    return TOKENS_PER_FIELD
+
+
+def _rows_per_call(fields: list[dict] | None = None) -> int:
+    """Rows asked for in ONE LLM call: as many as fit safely in the model's output, never more than MAX_ROWS_PER_CALL."""
+    per_row = sum(_field_tokens(f) for f in (fields or [])) or TOKENS_PER_FIELD * 10
+    return max(MIN_ROWS_PER_CALL, min(MAX_ROWS_PER_CALL, OUTPUT_TOKEN_BUDGET // per_row))
+
+
+def calls_needed(total: int, fields: list[dict] | None = None) -> int:
+    """How many model calls `total` rows take (the retries and the review rounds are not counted)."""
+    per_call = _rows_per_call(fields)
+    return -(-max(0, total) // per_call)
+
+
+def _half_state(state: dict, start: int, want: int) -> dict:
+    """The batch state for rows [start, start+want) of a batch (used to split a cut-off batch, or to top up a short one)."""
+    st = dict(state)
+    for key in ("assigned_options", "row_seeds", "assigned_entities"):
+        st[key] = (state.get(key) or [])[start:start + want]
+    st["row_count"] = want
+    st["row_offset"] = (state.get("row_offset") or 0) + start
+    return st
+
+
+async def _one_batch(system_prompt: str, batch_state: dict, fields: list[dict] | None = None) -> dict:
+    """One LLM call for one batch.
+    - A reply that was cut off (output limit) is not asked again as it is: the batch is split in two and each half is asked
+      for, so the tokens are not spent twice on the same cut-off reply.
+    - Any other failed call is tried once more before the batch counts as failed."""
     message = _build_user_message(batch_state)
     result = await _ask_llm_json(system_prompt, message, temperature=0.8, stage="Row generation")
+    if result.get("truncated"):
+        want = int(batch_state.get("row_count") or 0)
+        if want < 2:
+            return result
+        half = want // 2
+        logger.warning("generate_rows: a batch of %d row(s) was cut off by the output limit; asking for %d + %d instead", want, half, want - half)
+        first = await _one_batch(system_prompt, _half_state(batch_state, 0, half), fields)
+        if "error" in first:
+            return first
+        first_rows = [r for r in (first.get("rows") or []) if isinstance(r, dict)]
+        second_state = _half_state(batch_state, half, want - half)
+        id_like = [f["field_name"] for f in (fields or []) if f.get("kind") in ("identifier", "name")]
+        if first_rows and id_like:
+            seen = dict(second_state.get("already_generated") or {})
+            for n in id_like:
+                vals = [str(r[n]) for r in first_rows if r.get(n) is not None]
+                if vals:
+                    seen[n] = list(seen.get(n) or []) + vals
+            second_state["already_generated"] = seen
+        second = await _one_batch(system_prompt, second_state, fields)
+        rows = first_rows + ([r for r in (second.get("rows") or []) if isinstance(r, dict)] if "error" not in second else [])
+        out = {"rows": rows}
+        if first.get("resolved_geography"):
+            out["resolved_geography"] = first["resolved_geography"]
+        return out
     if "error" in result:
         logger.warning("generate_rows: batch failed (%s), trying once more", result["error"])
         result = await _ask_llm_json(system_prompt, message, temperature=0.8, stage="Row generation")
@@ -442,7 +525,7 @@ async def generate_rows(
     are not repeated. Returns (rows, rows per batch, resolved geography, error). `error` is only set when no row at all
     could be produced; a later failing batch just ends the loop with the rows already made."""
     fields = state.get("generated_fields") or []
-    per_call = _rows_per_call()
+    per_call = _rows_per_call(fields)
     system_prompt = _load_prompt("data_generator_prompt.txt")
     id_like = [f["field_name"] for f in fields if f.get("kind") in ("identifier", "name")]
     assignments = assignments or []
@@ -488,7 +571,7 @@ async def generate_rows(
                 st["geography"] = resolved_geography
                 st["geography_already_resolved"] = True
 
-        results = await asyncio.gather(*[_one_batch(system_prompt, st) for st in states])
+        results = await asyncio.gather(*[_one_batch(system_prompt, st, fields) for st in states])
 
         stopped = False
         for (start, want), result in zip(plans, results):
@@ -511,8 +594,23 @@ async def generate_rows(
             # The first batch resolves the typed place; later batches reuse it unchanged.
             if state.get("geography") and resolved_geography is None:
                 resolved_geography = result.get("resolved_geography") or state["geography"]
-            if len(batch) < want:      # short batch: the rows after it no longer line up with their assignments
-                break
+            if len(batch) < want:
+                # Short batch: the rows after it no longer line up with their assignments, so the batches of this wave that
+                # come after it would be thrown away (and their tokens wasted). Ask once for just the missing rows; when
+                # they arrive the next batch of the wave still lines up and is kept.
+                missing = want - len(batch)
+                top = make_state(start + len(batch), missing)
+                if resolved_geography is not None:
+                    top["geography"] = resolved_geography
+                    top["geography_already_resolved"] = True
+                top_result = await _one_batch(system_prompt, top, fields)
+                extra = [r for r in (top_result.get("rows") or []) if isinstance(r, dict)][:missing] if "error" not in top_result else []
+                if extra:
+                    rows.extend(extra)
+                    batches.append(len(extra))
+                    logger.info("generate_rows: topped up %d missing row(s) (%d/%d rows)", len(extra), len(rows), total)
+                if len(extra) < missing:
+                    break
 
         if stopped:
             break                       # (a short batch just ends the wave early: the next wave starts from the rows really made)

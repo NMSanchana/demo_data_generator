@@ -17,7 +17,7 @@ import json
 import logging
 import os
 
-from Agents.data_generator_agent import _ask_llm_json, _load_prompt
+from Agents.data_generator_agent import _ask_llm_json_cached, _load_prompt
 from service import locale_rules, option_plan
 
 logger = logging.getLogger(__name__)
@@ -39,7 +39,11 @@ async def _ask_exclusions(state: dict, combination: list[dict]) -> list[dict]:
             for c in combination
         ],
     }
-    result = await _ask_llm_json(_load_prompt("option_planner_prompt.txt"), json.dumps(payload), temperature=0.0)
+    # temperature 0: the same module, screen and option lists always give the same rules, so they are asked only once
+    result = await _ask_llm_json_cached(
+        "option_exclusions", _load_prompt("option_planner_prompt.txt"), json.dumps(payload), temperature=0.0,
+        stage="Option planner", valid=lambda r: isinstance(r.get("exclude"), list),
+    )
     if "error" in result:
         logger.warning("option_planner: model call failed, planning without exclusions: %s", result["error"])
         return []

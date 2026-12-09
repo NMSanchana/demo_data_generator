@@ -41,7 +41,7 @@ from Agents import architecture_agent
 from Agents import llm as llm_usage
 from service import token_usage
 from Agents.apm_resolver_agent import resolve_apm_schema
-from Agents.data_generator_agent import build_entity_assignment_map, existing_sample_rows
+from Agents.data_generator_agent import build_entity_assignment_map, calls_needed, existing_sample_rows
 from Agents.dimension_brief_agent import build_dimension_brief
 from steps import schema_extraction
 from tools.schema_parser import classify_fields
@@ -785,6 +785,8 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
                 "they are not reused (new keys continue after them).", sname,
             )
         log.info(f"Generating {planned_rows} row(s)" + (f" using {len(parent_values)} linked field(s)" if parent_values else "") + ".", sname)
+        # server log only (not the run log shown in the page): how many model calls the rows need
+        logger.info("generate: %s -> %d row(s), about %d row-generation call(s) (retries and review rounds not counted)", sname, planned_rows, calls_needed(planned_rows, ctx["fields"]))
         log.info(vol["reason"], sname)      # why this many rows (asked, raised for the combinations, or decided by Auto)
         for line in locale_rules.screen_effects(ctx["fields"], profile_rules):
             log.info(line, sname)
