@@ -251,6 +251,7 @@ class JobStatusResponse(BaseModel):
     profile_name: str | None = None
     mode:       str | None = None
     cancel_requested: bool = Field(False, description="A stop was requested; the run ends after the screen being generated")
+    tokens:     dict | None = Field(None, description="LLM tokens used so far by this run: total, per step and per screen (as reported by OpenAI)")
 
 
 class ActiveJobResponse(BaseModel):

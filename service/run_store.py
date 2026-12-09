@@ -106,6 +106,7 @@ async def _save(conn: asyncpg.Connection, meta: dict, results: list) -> dict:
                 # NOW(), which Postgres freezes at the start of the transaction.
                 "duration_seconds": meta.get("duration_seconds"),
                 "logs": meta.get("logs") or [],
+                "tokens": meta.get("tokens"),
             },
         )
 
@@ -1024,6 +1025,7 @@ async def get_bundle(profile_id: str, run_id: int) -> dict | None:
     version["is_current"] = False
     version["duration_seconds"] = (run["params"] or {}).get("duration_seconds")
     version["logs"] = (run["params"] or {}).get("logs") or []
+    version["tokens"] = (run["params"] or {}).get("tokens")
     return {
         "format": "demo-data-bundle",
         "format_version": 1,

@@ -2,7 +2,8 @@ import json
 import logging
 
 from Agents.data_generator_agent import _ask_llm_json, _load_prompt
-from Agents.llm import get_client, get_model
+from Agents import llm
+from Agents.llm import get_model
 from Agents.row_verifier_agent import _field_brief
 from service import row_verifier
 
@@ -244,10 +245,9 @@ async def chat(
         if m.get("role") in ("user", "assistant") and str(m.get("content") or "").strip():
             convo.append({"role": m["role"], "content": str(m["content"])})
 
-    client = get_client()
     reply = ""
     for _ in range(MAX_TURNS):
-        response = await client.chat.completions.create(model=get_model(), messages=convo, tools=TOOLS, tool_choice="auto", temperature=0.2)
+        response = await llm.chat(stage="Data assistant", model=get_model(), messages=convo, tools=TOOLS, tool_choice="auto", temperature=0.2)
         msg = response.choices[0].message
         if not msg.tool_calls:
             reply = (msg.content or "").strip()

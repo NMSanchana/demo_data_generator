@@ -20,6 +20,7 @@ import uuid
 from typing import Any
 
 from service.run_log import RunLog
+from service.token_usage import TokenTracker
 
 MAX_JOBS = 50
 JOB_TTL_SECONDS = 6 * 3600
@@ -41,6 +42,7 @@ class Job:
         self.status = "preparing"  # preparing | running | completed | failed
         self.error: str | None = None
         self.log = RunLog()
+        self.tokens = TokenTracker()  # the LLM tokens of this run, in total and per screen / step
         self.screens: list[dict] = []
         self.results: list[dict] = []
         self.storage: dict | None = None
@@ -122,6 +124,7 @@ class Job:
             "profile_name": self.profile_name,
             "mode": self.mode,
             "cancel_requested": self.cancel_requested,
+            "tokens": self.tokens.snapshot(),
         }
 
 

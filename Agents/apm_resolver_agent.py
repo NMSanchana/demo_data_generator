@@ -6,7 +6,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from Agents.llm import get_client, get_model
+from Agents import llm
+from Agents.llm import get_model
 
 from localedata.apm_modules import APM_MODULES
 from service import apm_screen_map
@@ -43,9 +44,9 @@ def _load_prompt() -> str:
 
 
 async def _ask_llm(user_message: str) -> dict:
-    client = get_client()
     try:
-        response = await client.chat.completions.create(
+        response = await llm.chat(
+            stage="APM resolver",
             model=get_model(),
             messages=[
                 {"role": "system", "content": _load_prompt()},

@@ -4,7 +4,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from Agents.llm import get_client, get_model
+from Agents import llm
+from Agents.llm import get_model
 
 from service.gitlab_service import get_gitlab_service
 from tools import architecture_resolver_fuzzy as fuzzy
@@ -21,9 +22,9 @@ def _load_prompt() -> str:
 
 
 async def _ask_llm(user_message: str) -> dict:
-    client = get_client()
     try:
-        response = await client.chat.completions.create(
+        response = await llm.chat(
+            stage="Architecture",
             model=get_model(),
             messages=[
                 {"role": "system", "content": _load_prompt()},

@@ -2,11 +2,13 @@ import asyncio
 import json
 import logging
 import os
+import sys
 from pathlib import Path
 
 from dotenv import load_dotenv
 
-from Agents.llm import get_client, get_model
+from Agents import llm
+from Agents.llm import get_model
 from service import entity_assign, locale_rules
 
 load_dotenv()
@@ -47,6 +49,19 @@ def _fit_sample(rows: list[dict]) -> list[dict]:
     return rows
 
 
+def _cap_already_generated(already: dict) -> dict:
+    """The values earlier batches of this run produced, as listed in the prompt. Every later batch used to be sent ALL of
+    them, so a big screen paid for the same list again and again. Only the highest ones (naturally sorted, which is what a
+    running sequence must continue after) are listed, up to ALREADY_GENERATED_IN_PROMPT per field; identifier_dedup still
+    checks every value in code."""
+    cap = _env_int("ALREADY_GENERATED_IN_PROMPT", 100)
+    out: dict = {}
+    for name, values in (already or {}).items():
+        vals = list(values)
+        out[name] = vals if len(vals) <= cap else sorted(vals, key=_natural_key)[-cap:]
+    return out
+
+
 def _used_values_for_prompt(existing_values: dict) -> dict:
     """{field: {"total": n, "latest": [...]}}: the highest (naturally sorted) values are the ones a new sequence must
     continue after. Only a bounded number is listed; the code that follows checks ALL of them."""
@@ -63,10 +78,17 @@ def _load_prompt(filename: str) -> str:
     return (Path(__file__).resolve().parent.parent / "prompts" / filename).read_text(encoding="utf-8")
 
 
-async def _ask_llm_json(system_prompt: str, user_message: str, temperature: float) -> dict:
-    client = get_client()
+def _j(value) -> str:
+    """Compact JSON for the prompt: no spaces after , and : (the model reads it the same, it costs fewer tokens)."""
+    return json.dumps(value, default=str, separators=(",", ":"))
+
+
+async def _ask_llm_json(system_prompt: str, user_message: str, temperature: float, stage: str | None = None) -> dict:
+    # The step a call belongs to (for the token count): named by the caller, else taken from the agent module that asks.
+    stage = stage or llm.stage_of_module(sys._getframe(1).f_globals.get("__name__"))
     try:
-        response = await client.chat.completions.create(
+        response = await llm.chat(
+            stage=stage,
             model=get_model(),
             messages=[
                 {"role": "system", "content": system_prompt},
@@ -103,13 +125,13 @@ async def build_entity_assignment_map(
         parts.append(f"geography: {geography}")
     if dimension_brief:
         parts.append("dimension_brief (every dimension of the profile, already read; the values must fit it):")
-        parts.append(json.dumps(dimension_brief, default=str))
+        parts.append(_j(dimension_brief))
     parts.append("")
     parts.append("picklist_field_names:")
-    parts.append(json.dumps(picklist_field_names))
+    parts.append(_j(picklist_field_names))
     user_message = "\n".join(parts)
 
-    result = await _ask_llm_json(system_prompt, user_message, temperature=0.7)
+    result = await _ask_llm_json(system_prompt, user_message, temperature=0.7, stage="Entity pools")
     if "error" in result:
         logger.warning("build_entity_assignment_map: LLM call failed, screens will generate independently: %s", result["error"])
         return {}
@@ -155,7 +177,7 @@ def _locale_block(state: dict, fields: list[dict]) -> list[str]:
             block["amount_rule"] = f"This screen has no currency dropdown: every money field is a {base} amount."
     if not block:
         return []
-    return ["", "locale_rules (currency, language and country of this screen; follow them exactly):", json.dumps(block, default=str)]
+    return ["", "locale_rules (currency, language and country of this screen; follow them exactly):", _j(block)]
 
 
 def _build_user_message(state: dict) -> str:
@@ -165,7 +187,6 @@ def _build_user_message(state: dict) -> str:
     parts = [
         f"module: {state['module']}",
         f"screen: {state['screen']}",
-        f"row_count: {row_count}",
     ]
 
     if state.get("domain"):
@@ -189,7 +210,7 @@ def _build_user_message(state: dict) -> str:
             "shapes the data of this screen, none is optional. Follow shared_facts exactly, and where two dimensions "
             "disagree follow the winner named in conflicts):"
         )
-        parts.append(json.dumps(brief, default=str))
+        parts.append(_j(brief))
 
     parts.extend(_locale_block(state, fields))
 
@@ -206,7 +227,7 @@ def _build_user_message(state: dict) -> str:
             "value must match), minimum/maximum (numeric range). Respect all "
             "of these when generating a value for a field that has them):"
         )
-        parts.append(json.dumps(apm_type_hints))
+        parts.append(_j(apm_type_hints))
 
         parent_values = state.get("parent_values") or {}
         fk_options_block = {
@@ -221,7 +242,7 @@ def _build_user_message(state: dict) -> str:
                 "real id values listed here, matched to whichever option "
                 "best fits the row's context -- never invent a new id):"
             )
-            parts.append(json.dumps(fk_options_block))
+            parts.append(_j(fk_options_block))
 
     parent_values = state.get("parent_values") or {}
     if parent_values:
@@ -232,7 +253,7 @@ def _build_user_message(state: dict) -> str:
             "list -- never invent one, never alter it. Spread the rows across the listed values so several "
             "parent records are used, and let the rest of the row make sense with the chosen parent):"
         )
-        parts.append(json.dumps(parent_values))
+        parts.append(_j(parent_values))
 
     entity_assignment_map = state.get("entity_assignment_map") or {}
     relevant_pools = {
@@ -249,19 +270,7 @@ def _build_user_message(state: dict) -> str:
             "field, so the same named entities appear consistently across every "
             "screen in this request):"
         )
-        parts.append(json.dumps(relevant_pools))
-
-    row_total = state.get("row_total") or 0
-    if row_total > row_count:
-        first = (state.get("row_offset") or 0) + 1
-        parts.append("")
-        parts.append(
-            f"row_position (this reply holds rows {first} to {first + row_count - 1} of {row_total} for this screen. Other replies "
-            "for the other rows are written at the same time, so when a code or number is a running sequence, row k of the whole "
-            "screen gets the k-th number of the sequence (continuing after used_values when listed). Never restart at 1 in a later "
-            "reply. Names, codes and other unique values must differ from every other row of the screen):"
-        )
-        parts.append(json.dumps({"first_row": first, "last_row": first + row_count - 1, "total_rows": row_total}))
+        parts.append(_j(relevant_pools))
 
     existing_rows = state.get("existing_rows") or []
     if existing_rows:
@@ -272,7 +281,7 @@ def _build_user_message(state: dict) -> str:
             "ADDING new rows after them, not replacing them. Write the new rows so they belong to the same dataset: follow "
             "the rules in the instructions for adding to existing data):"
         )
-        parts.append(json.dumps(_fit_sample(existing_rows), default=str))
+        parts.append(_j(_fit_sample(existing_rows)))
 
     # Unique keys already used: stored rows when adding, and (in every mode, a new version included) everything that
     # earlier generations and pushes already took. Keys that are taken are rejected by the target system.
@@ -284,9 +293,39 @@ def _build_user_message(state: dict) -> str:
             "reuse any of them, in any letter case. \"latest\" lists the highest ones: continue numbering and code "
             "sequences after them, keeping the same prefix, separator and number of digits):"
         )
-        parts.append(json.dumps(used))
+        parts.append(_j(used))
 
-    already = state.get("already_generated") or {}
+    self_parents = state.get("self_parent_fields") or {}
+    if self_parents:
+        parts.append("")
+        parts.append(
+            "self_parent_fields (these fields point at ANOTHER row of this same screen, a hierarchy. Write an empty string "
+            "for them: they are linked to earlier rows after generation):"
+        )
+        parts.append(_j(sorted(self_parents)))
+
+    parts.append("")
+    parts.append("fields:")
+    parts.append(_j(_prompt_fields(fields, state.get("option_plan"), state.get("entity_fields"))))
+
+    # From here on the message differs from batch to batch of the same screen. Everything above is the same for all of them, so
+    # OpenAI's prompt cache serves it at half price instead of billing it again.
+    parts.append("")
+    parts.append(f"row_count: {row_count}")
+
+    row_total = state.get("row_total") or 0
+    if row_total > row_count:
+        first = (state.get("row_offset") or 0) + 1
+        parts.append("")
+        parts.append(
+            f"row_position (this reply holds rows {first} to {first + row_count - 1} of {row_total} for this screen. Other replies "
+            "for the other rows are written at the same time, so when a code or number is a running sequence, row k of the whole "
+            "screen gets the k-th number of the sequence (continuing after used_values when listed). Never restart at 1 in a later "
+            "reply. Names, codes and other unique values must differ from every other row of the screen):"
+        )
+        parts.append(_j({"first_row": first, "last_row": first + row_count - 1, "total_rows": row_total}))
+
+    already = _cap_already_generated(state.get("already_generated") or {})
     if already:
         parts.append("")
         parts.append(
@@ -294,7 +333,7 @@ def _build_user_message(state: dict) -> str:
             "these values. Do NOT repeat any of them, and continue identifier numbering "
             "after them):"
         )
-        parts.append(json.dumps(already))
+        parts.append(_j(already))
 
     if state.get("regenerating"):
         parts.append("")
@@ -312,7 +351,7 @@ def _build_user_message(state: dict) -> str:
             "field, written exactly as given (a number stays a number, true/false stay booleans). Never replace it with another "
             "value. Write every other field so the whole row makes sense with these values):"
         )
-        parts.append(json.dumps([{"row": k + 1, "values": a} for k, a in enumerate(assigned)], default=str))
+        parts.append(_j([{"row": k + 1, "values": a} for k, a in enumerate(assigned)]))
 
     entities = state.get("assigned_entities") or []
     if any(entities):
@@ -324,7 +363,7 @@ def _build_user_message(state: dict) -> str:
             "email and so on. Never change, shorten or replace one. Write every other field so the row makes sense for that "
             "entity: a row for a Finance employee gets finance-style details, an amount fits a customer's size):"
         )
-        parts.append(json.dumps([{"row": k + 1, "values": e} for k, e in enumerate(entities)], default=str))
+        parts.append(_j([{"row": k + 1, "values": e} for k, e in enumerate(entities)]))
 
     seeds = state.get("row_seeds") or []
     if any(seeds):
@@ -333,20 +372,7 @@ def _build_user_message(state: dict) -> str:
             "row_seeds (this screen is a fixed master set. Row k of THIS reply is exactly the record listed: put its code, "
             "name and symbol in the matching fields, and fill the other fields so they fit that record):"
         )
-        parts.append(json.dumps([{"row": k + 1, **(sd or {})} for k, sd in enumerate(seeds)], default=str))
-
-    self_parents = state.get("self_parent_fields") or {}
-    if self_parents:
-        parts.append("")
-        parts.append(
-            "self_parent_fields (these fields point at ANOTHER row of this same screen, a hierarchy. Write an empty string "
-            "for them: they are linked to earlier rows after generation):"
-        )
-        parts.append(json.dumps(sorted(self_parents)))
-
-    parts.append("")
-    parts.append("fields:")
-    parts.append(json.dumps(_prompt_fields(fields, state.get("option_plan"), state.get("entity_fields"))))
+        parts.append(_j([{"row": k + 1, **(sd or {})} for k, sd in enumerate(seeds)]))
 
     return "\n".join(parts)
 
@@ -359,7 +385,8 @@ def _prompt_fields(fields: list[dict], plan: dict | None, entity_fields: list[st
     from_universe = set(entity_fields or [])
     out = []
     for f in fields:
-        g = {k: v for k, v in f.items() if k != "options"}
+        # "selector" (a CSS hook of the screen) and empty values mean nothing to the model; False and 0 do, so they stay
+        g = {k: v for k, v in f.items() if k not in ("options", "selector", "source_tag") and v not in (None, "", [], {})}
         if f["field_name"] in assigned:
             g.pop("allowed_values", None)
             g["value_comes_from"] = "assigned_options"
@@ -385,10 +412,11 @@ def _rows_per_call() -> int:
 
 async def _one_batch(system_prompt: str, batch_state: dict) -> dict:
     """One LLM call for one batch. A failed call is tried once more before the batch counts as failed."""
-    result = await _ask_llm_json(system_prompt, _build_user_message(batch_state), temperature=0.8)
+    message = _build_user_message(batch_state)
+    result = await _ask_llm_json(system_prompt, message, temperature=0.8, stage="Row generation")
     if "error" in result:
         logger.warning("generate_rows: batch failed (%s), trying once more", result["error"])
-        result = await _ask_llm_json(system_prompt, _build_user_message(batch_state), temperature=0.8)
+        result = await _ask_llm_json(system_prompt, message, temperature=0.8, stage="Row generation")
     return result
 
 
@@ -550,9 +578,10 @@ async def regenerate_rows(state: dict, indexes: list[int]) -> list[dict]:
     redo_state["regenerating"] = True
     entities = state.get("entity_assignments") or []
     redo_entities = [entities[i] if i < len(entities) else {} for i in indexes] if entities else []
-    new_rows, _, _, error = await generate_rows(
-        redo_state, len(indexes), assignments=assignments, seeds=seeds, other_rows=keep, entities=redo_entities,
-    )
+    with llm.stage("Regenerate flagged rows"):
+        new_rows, _, _, error = await generate_rows(
+            redo_state, len(indexes), assignments=assignments, seeds=seeds, other_rows=keep, entities=redo_entities,
+        )
     if error:
         logger.warning("regenerate_rows: could not redo %d row(s): %s", len(indexes), error)
         return []

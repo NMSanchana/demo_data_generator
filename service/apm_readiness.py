@@ -22,6 +22,11 @@ _jobs: dict[str, dict] = {}
 _ALL = "*"
 
 
+def _bare(module: str | None) -> str:
+    """'<product>::projects' -> 'projects'. The catalog id and the bare KMS code both work."""
+    return (module or "").strip().split("::")[-1].strip()
+
+
 def enabled() -> bool:
     return os.getenv("APM_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
 
@@ -52,7 +57,7 @@ async def _ensure_table() -> None:
 
 
 def _screens(snapshot: dict, module: str | None) -> list[dict]:
-    wanted = (module or "").strip().upper()
+    wanted = _bare(module).upper()
     out = []
     for f in snapshot["catalog"]["features"]:
         if f.get("generatable") is False:
@@ -65,6 +70,7 @@ def _screens(snapshot: dict, module: str | None) -> list[dict]:
 
 
 async def _stored(module: str | None) -> dict[str, dict]:
+    module = _bare(module) or None
     try:
         await _ensure_table()
         async with get_pool().acquire() as conn:
@@ -152,6 +158,7 @@ def _status(stored: dict | None) -> str:
 
 
 async def list_readiness(module: str | None = None) -> dict:
+    module = _bare(module) or None
     snapshot = await kms_catalog.get_snapshot()
     screens = _screens(snapshot, module)
     stored = await _stored(module)
@@ -208,6 +215,7 @@ async def _run_check(key: str, entries: list[dict], force: bool) -> None:
 
 async def start_check(module: str | None, screen_id: str | None, force: bool, only_unchecked: bool) -> dict:
     """Starts the check in the background and returns at once. Poll list_readiness() for progress."""
+    module = _bare(module) or None
     if not enabled():
         return {"started": False, "reason": "APM is switched off (APM_ENABLED=false), so nothing can be checked."}
     snapshot = await kms_catalog.get_snapshot()

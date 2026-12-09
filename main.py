@@ -38,6 +38,8 @@ from service import active_flags, apm_lookup, row_verifier
 from service.push_fixer import PushFixer
 from service.run_log import RunLog, plain_error
 from Agents import architecture_agent
+from Agents import llm as llm_usage
+from service import token_usage
 from Agents.apm_resolver_agent import resolve_apm_schema
 from Agents.data_generator_agent import build_entity_assignment_map, existing_sample_rows
 from Agents.dimension_brief_agent import build_dimension_brief
@@ -460,6 +462,8 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
     )
 
     log = job.log
+    llm_usage.bind_tracker(job.tokens)  # every OpenAI call of this run is counted in job.tokens (service/token_usage.py)
+    llm_usage.set_screen(None)
     mode_label = {"full": "Full", "partial": "Partial", "add": "Add to existing"}.get(request.profile.mode or "", "Partial")
     n_requested = sum(len(f.data_templates) for f in request.features)
     log.info(
@@ -653,6 +657,9 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
     job.set_phase("running")
 
     def finish(key: int, result: ScreenResult, status: str, seconds: float | None = None) -> None:
+        tokens_line = job.tokens.screen_line(result.screen)
+        if tokens_line:
+            log.info(f"Tokens used: {tokens_line}.", result.screen)
         results_by_key[key] = result
         job.add_result(
             key, result.model_dump(), status=status, row_count=result.row_count,
@@ -673,6 +680,7 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
             break
         feat = ctx["feature"]
         key = ctx["_key"]
+        llm_usage.set_screen(ctx["screen_name"])  # the OpenAI calls made from here on are counted for this screen
 
         apm_resolution = ctx["apm_resolution"]
         apm_ready = bool(apm_resolution.get("ok"))
@@ -933,6 +941,7 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
             consistency_notes=consistency_notes,
         ), "done", took)
 
+    llm_usage.set_screen(None)
     summary_line = checker.totals()
     if summary_line:
         log.warning(summary_line)
@@ -962,6 +971,15 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
         f"Finished: {len(generated)} screen(s) generated" + (f", {reused_n} reused" if reused_n else "") + (f", {failed_n} failed" if failed_n else "")
         + f", {total_rows} new row(s), in {meta['duration_seconds']}s. Storing in the profile database."
     )
+    tokens_total = job.tokens.total_line()
+    if tokens_total:
+        shared = job.tokens.screen_bucket(token_usage.SHARED)
+        log.info(f"Tokens used by the whole run: {tokens_total}." + (f" By step: {job.tokens.stage_line()}." if job.tokens.stage_line() else ""))
+        if shared and shared["calls"]:
+            log.info(f"Of these, shared by every screen (dimension brief, entity pools, connected universe, screen lookup): {token_usage.line(shared)}.")
+    else:
+        log.warning("No token usage was recorded for this run.")
+    meta["tokens"] = job.tokens.snapshot()
     meta["logs"] = list(log.entries)
     storage = await run_store.save_run(request.profile.id, meta, to_store)
     if storage.get("saved"):
