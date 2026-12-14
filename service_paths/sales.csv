@@ -1,0 +1,7 @@
+"service_key","service_path","source_file","source_line","branch","source_commit"
+"Sales.Address.Selectlist","/fws/Address/GetSelectListAddress","projects/gbhost/public/api/gb5api/sales.ts","2","main","5961c08c23db148f10639f0e557df8a4b749aa8c"
+"Sales.GBPeriod.Selectlist","/fws/GBPeriod/GetSelectListGBPeriod","projects/gbhost/public/api/gb5api/sales.ts","3","main","5961c08c23db148f10639f0e557df8a4b749aa8c"
+"Sales.CashDiscount.Selectlist","/mms/CashDiscount/GetSelectListCashDiscount","projects/gbhost/public/api/gb5api/sales.ts","4","main","5961c08c23db148f10639f0e557df8a4b749aa8c"
+"Sales.CashDiscount.Get","/mms/CashDiscount/GetCashDiscountById","projects/gbhost/public/api/gb5api/sales.ts","5","main","5961c08c23db148f10639f0e557df8a4b749aa8c"
+"Sales.CashDiscount.Save","/mms/CashDiscount/SaveCashDiscount","projects/gbhost/public/api/gb5api/sales.ts","6","main","5961c08c23db148f10639f0e557df8a4b749aa8c"
+"Sales.CashDiscount.Delete","/mms/CashDiscount/DeleteCashDiscount","projects/gbhost/public/api/gb5api/sales.ts","7","main","5961c08c23db148f10639f0e557df8a4b749aa8c"

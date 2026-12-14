@@ -1,0 +1,6 @@
+"service_key","service_path","source_file","source_line","branch","source_commit"
+"Crm.ServiceLevelAssignment.PicklistSLA","/crm/SLA/GetSelectListSLA","projects/gbhost/public/api/gb5api/crmsales.ts","2","main","5961c08c23db148f10639f0e557df8a4b749aa8c"
+"Crm.ServiceLevelAssignment.GetSLA","/crm/SLA/GetSLA","projects/gbhost/public/api/gb5api/crmsales.ts","3","main","5961c08c23db148f10639f0e557df8a4b749aa8c"
+"Crm.ServiceLevelAssignment.SaveSLA","/crm/SLA/SaveSLA","projects/gbhost/public/api/gb5api/crmsales.ts","4","main","5961c08c23db148f10639f0e557df8a4b749aa8c"
+"Crm.ServiceLevelAssignment.DeleteSLA","/crm/SLA/DeleteSLA","projects/gbhost/public/api/gb5api/crmsales.ts","5","main","5961c08c23db148f10639f0e557df8a4b749aa8c"
+"Crm.CallSet.SelectList","/crm/CallSet/GetSelectListCallSet","projects/gbhost/public/api/gb5api/crmsales.ts","6","main","5961c08c23db148f10639f0e557df8a4b749aa8c"

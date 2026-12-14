@@ -1,0 +1,18 @@
+Frontend service-path snapshot
+
+Source directory: projects/gbhost/public/api/gb5api/
+Source branch: main
+Source commit: 5961c08c23db148f10639f0e557df8a4b749aa8c
+Export date: 2026-12-11
+
+55 module CSV files; 3970 active mapping declarations.
+competencymanagement.csv and subcontract.csv contain only headers because their source registries are empty.
+index.csv lists module counts. gb5api-endpoints.ts combines these modules; it contains no direct service-path mappings and is not exported as a module.
+
+Columns: service_key, service_path, source_file, source_line, branch, source_commit.
+Source lines are 1-based. Commented-out mappings are excluded. Template paths using the local PMS constant are resolved to /pms.
+Original key/path spelling, capitalization, missing leading slashes, and duplicate keys are preserved. Counts are declarations, not necessarily unique endpoints. If a key occurs more than once, JavaScript object and registry merge order determine the effective runtime mapping; this export does not deduplicate or choose a winner.
+
+This is a source snapshot, not a live APM endpoint validation. main may differ from the deployed build. maintenance-service-paths.csv in this folder is an older snapshot retained unchanged; it is separate from maintenance.csv and excluded from index.csv counts.
+These CSVs do not define HTTP methods, request/response DTOs, picker filters, authentication, or field-to-service relationships. Those require Swagger and frontend form/picklist metadata. A service key ending in Post is not proof of its HTTP method.
+No generation/runtime code was changed to consume these files, and no ERP records were created or modified.

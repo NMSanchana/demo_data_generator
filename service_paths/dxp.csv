@@ -1,0 +1,3 @@
+"service_key","service_path","source_file","source_line","branch","source_commit"
+"Admin.DXP.Party.InvitePartnerToDxp","/dxp/DXP/Party/InvitePartnerToDxp","projects/gbhost/public/api/gb5api/dxp.ts","7","main","5961c08c23db148f10639f0e557df8a4b749aa8c"
+"Admin.DXP.Party.GetPrincipalInvites","/dxp/DXP/Party/GetPrincipalInvites","projects/gbhost/public/api/gb5api/dxp.ts","8","main","5961c08c23db148f10639f0e557df8a4b749aa8c"

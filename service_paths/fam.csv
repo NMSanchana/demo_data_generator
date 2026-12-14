@@ -1,0 +1,5 @@
+"service_key","service_path","source_file","source_line","branch","source_commit"
+"FAM.Depreciation.Get","/fam/Depreciation/GetDepreciation","projects/gbhost/public/api/gb5api/fam.ts","2","main","5961c08c23db148f10639f0e557df8a4b749aa8c"
+"FAM.Asset.Get","/fms/Asset/GetAsset","projects/gbhost/public/api/gb5api/fam.ts","3","main","5961c08c23db148f10639f0e557df8a4b749aa8c"
+"FAM.AssetSchedule.Selectlist","/fam/AssetSchedule/GetSelectListAssetSchedule","projects/gbhost/public/api/gb5api/fam.ts","4","main","5961c08c23db148f10639f0e557df8a4b749aa8c"
+"FAM.Depreciation.Selectlist","/fam/Depreciation/GetSelectListDepreciation","projects/gbhost/public/api/gb5api/fam.ts","5","main","5961c08c23db148f10639f0e557df8a4b749aa8c"

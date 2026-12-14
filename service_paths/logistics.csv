@@ -1,0 +1,4 @@
+"service_key","service_path","source_file","source_line","branch","source_commit"
+"Logistics.Booking.Get","/ls/Booking/GetBooking","projects/gbhost/public/api/gb5api/logistics.ts","2","main","5961c08c23db148f10639f0e557df8a4b749aa8c"
+"Logistics.Route.Selectlist","/ls/Route/GetSelectListRoute","projects/gbhost/public/api/gb5api/logistics.ts","3","main","5961c08c23db148f10639f0e557df8a4b749aa8c"
+"Logistics.Route.GetList","/ls/Route/GetRouteList","projects/gbhost/public/api/gb5api/logistics.ts","4","main","5961c08c23db148f10639f0e557df8a4b749aa8c"
