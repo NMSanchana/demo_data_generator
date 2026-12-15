@@ -704,25 +704,26 @@ class ProfileTargetTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("rows_added=rows_added" in q for q in queries))
         self.assertTrue(any("params=params - 'pending_write'" in q for q in queries))
 
-    async def test_binding_claims_once_and_rejects_other_database_or_profile(self):
+    async def test_any_profile_can_use_any_target_database(self):
         context = {"api_host": "https://ERP.invalid/", "database": "HealthCare"}
-        binding = {"api_host": "https://erp.invalid", "database": "healthcare"}
+        target = {"api_host": "https://erp.invalid", "database": "healthcare"}
         conn = AsyncMock()
-        conn.transaction = lambda: _AsyncContext(None)
-        conn.fetchrow.return_value = {"apm_binding": None}
-        conn.fetchval.return_value = None
+        conn.fetchval.return_value = 1
         pool = SimpleNamespace(acquire=lambda: _AsyncContext(conn))
         with patch("service.profiles_service.get_pool", return_value=pool):
-            self.assertEqual(await profiles_service.bind_apm_target("health", context), binding)
-            conn.fetchrow.return_value = {"apm_binding": binding}
-            self.assertEqual(await profiles_service.bind_apm_target("health", context), binding)
-            with self.assertRaisesRegex(ValueError, "another APM"):
-                await profiles_service.bind_apm_target("health", {**context, "database": "auto"})
-            conn.fetchrow.return_value = {"apm_binding": None}
-            conn.fetchval.return_value = "health"
-            with self.assertRaisesRegex(ValueError, "another profile"):
-                await profiles_service.bind_apm_target("auto", context)
-            conn.fetchrow.return_value = None
+            # same database for two different profiles
+            self.assertEqual(await profiles_service.bind_apm_target("health", context), target)
+            self.assertEqual(await profiles_service.bind_apm_target("auto", context), target)
+            # the same profile switching to another database, and to another server
+            self.assertEqual((await profiles_service.bind_apm_target("health", {**context, "database": "auto"}))["database"], "auto")
+            self.assertEqual((await profiles_service.bind_apm_target("health", {**context, "api_host": "https://other.invalid"}))["api_host"],
+                             "https://other.invalid")
+            # nothing is written: the profile is never bound to a target
+            conn.execute.assert_not_called()
+            # still required: a named database, and a saved profile
+            with self.assertRaisesRegex(ValueError, "named APM database"):
+                await profiles_service.bind_apm_target("health", {"api_host": "https://erp.invalid", "database": ""})
+            conn.fetchval.return_value = None
             with self.assertRaisesRegex(ValueError, "Save the profile"):
                 await profiles_service.bind_apm_target("missing", context)
 

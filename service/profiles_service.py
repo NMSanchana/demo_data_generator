@@ -40,25 +40,21 @@ async def get_profile(profile_id: str) -> dict | None:
 
 
 async def bind_apm_target(profile_id: str, context: dict) -> dict:
-    """First connected run claims the target; later runs cannot silently move it."""
-    binding = {"api_host": str(context.get("api_host") or "").strip().rstrip("/").lower(),
-               "database": str(context.get("database") or "").strip().casefold()}
-    if not all(binding.values()):
+    """Checks that a target database is connected for this profile. It does NOT bind anything.
+
+    A target is only an APM server + database. Any profile may use any database, a profile may switch to another one
+    at any time, and two profiles may use the same one. What a database already holds (employees, models, earlier
+    records ...) is read from that database during the run. ERP IDs saved by an earlier run are only reused for the
+    same server, database and login (run_store.confirmed_screen_rows), so IDs of one database never leak into another.
+    Returns the target as {"api_host", "database"}."""
+    target = {"api_host": str(context.get("api_host") or "").strip().rstrip("/").lower(),
+              "database": str(context.get("database") or "").strip().casefold()}
+    if not all(target.values()):
         raise ValueError("Connect to a named APM database before generating")
     async with get_pool().acquire() as conn:
-        async with conn.transaction():
-            await conn.execute("SELECT pg_advisory_xact_lock($1)", 7_411_004)
-            row = await conn.fetchrow("SELECT apm_binding FROM ddpa_profiles WHERE id=$1 FOR UPDATE", profile_id)
-            if row is None:
-                raise ValueError("Save the profile before connecting its ERP database")
-            if row["apm_binding"] and row["apm_binding"] != binding:
-                raise ValueError("This profile is bound to another APM server/database. Reconnect to its original target.")
-            other = await conn.fetchval(
-                "SELECT id FROM ddpa_profiles WHERE apm_binding=$1::jsonb AND id<>$2", binding, profile_id)
-            if other:
-                raise ValueError("This ERP database already belongs to another profile. Choose a separate target database.")
-            await conn.execute("UPDATE ddpa_profiles SET apm_binding=$2::jsonb WHERE id=$1", profile_id, binding)
-    return binding
+        if await conn.fetchval("SELECT 1 FROM ddpa_profiles WHERE id=$1", profile_id) is None:
+            raise ValueError("Save the profile before connecting its ERP database")
+    return target
 
 
 def _snapshot(row: dict | None) -> dict | None:
