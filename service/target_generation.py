@@ -14,7 +14,7 @@ import httpx
 from jsonschema import Draft7Validator, FormatChecker
 
 from models import ResolvedFeature, ScreenResult
-from service import apm_auth, kms_catalog, relationship_planner, run_store, active_flags, profiles_service
+from service import apm_auth, kms_catalog, relationship_planner, run_store, active_flags, profiles_service, reconcile
 from service.apm_client import business_error
 from service.apm_lookup import extract_saved_id, read_target_sql_record, target_sql_settings
 from service.apm_session import clean_header, system_values
@@ -118,26 +118,70 @@ def build_body(operation, row, fields, login, linked_ids, omitted):
     return body
 
 
+_ROLES = ("Code", "Name", "Title")
+
+
+def _own_fields(fields, picker, own_screen, owners):
+    """Fields that describe the record itself, not a parent: no link, a link to the screen's own ID
+    (DomainCode/DomainName -> DomainId on Skill Domain), or a table owned by this screen."""
+    own_ids = {norm(f["field_name"]) for f in fields if f.get("primary_key")}
+    picker_id = norm((picker or {}).get("id"))
+    if picker_id:
+        own_ids.add(picker_id)
+    return [f for f in fields
+            if not f.get("link_field") or norm(f.get("link_field")) in own_ids
+            or owners.get(str(f.get("fk_table", "")).upper()) == own_screen]
+
+
+def _column_for(columns, role, field_name):
+    """The picker column for one role: exact role (Code), else the field's own name (DomainCode), else a column that
+    ends with the role. More than one candidate at a step means no answer; nothing is guessed."""
+    wanted_role, wanted_field = norm(role), norm(field_name)
+    for test in (lambda c: norm(c) == wanted_role, lambda c: norm(c) == wanted_field,
+                 lambda c: norm(c).endswith(wanted_role)):
+        found = [c for c in columns if test(c)]
+        if len(found) == 1:
+            return found[0]
+        if len(found) > 1:
+            return None
+    return None
+
+
+def _same_value(erp_value, wanted, limit=None):
+    """Equal ignoring case/space, or equal after the ERP shortened the value to the column length."""
+    erp = str(erp_value).strip().casefold()
+    if erp == wanted:
+        return True
+    try:
+        limit = int(limit) if limit else 0
+    except (TypeError, ValueError):
+        limit = 0
+    return bool(limit and len(wanted) > limit and erp == wanted[:limit])
+
+
 def match_record(records, row, fields, picker, own_screen, owners):
-    """Match explicit own code/name columns. Ambiguous matches never choose a row."""
-    own = [f for f in fields if not f.get("link_field") or owners.get(str(f.get("fk_table", "")).upper()) == own_screen]
+    """Match the record's own code/name/title columns. Ambiguous matches never choose a row."""
+    own = _own_fields(fields, picker, own_screen, owners)
     tests = []
-    for role in ("Code", "Name"):
-        columns = [c for c in picker["columns"] if norm(c) == norm(role)]
-        candidates = [f["field_name"] for f in own if norm(f["field_name"]).endswith(norm(role))
+    for role in _ROLES:
+        candidates = [f for f in own if norm(f["field_name"]).endswith(norm(role))
                       and row.get(f["field_name"]) not in (None, "")]
-        if len(columns) == 1 and len(candidates) == 1:
-            tests.append((columns[0], str(row[candidates[0]]).strip().casefold()))
+        if len(candidates) != 1:
+            continue
+        column = _column_for(picker["columns"], role, candidates[0]["field_name"])
+        if column:
+            tests.append((column, str(row[candidates[0]["field_name"]]).strip().casefold(),
+                          candidates[0].get("max_length")))
     if not tests:
         raise RegistryError("Cannot identify the record's own unique code/name for duplicate checking")
     # Codes take precedence. Do not match an unrelated descriptive field.
-    column, value = tests[0]
-    found = [r for r in records if str(record_value(r, column, source=picker.get("path"))).strip().casefold() == value]
+    column, value, limit = tests[0]
+    found = [r for r in records if _same_value(record_value(r, column, source=picker.get("path")), value, limit)]
     if len(found) > 1:
         raise RegistryError(f"Multiple ERP records match {column}={value}; explicit selection is required")
     if found:
-        for extra_column, expected in tests[1:]:
-            if str(record_value(found[0], extra_column, source=picker.get("path"))).strip().casefold() != expected:
+        for extra_column, expected, extra_limit in tests[1:]:
+            if not _same_value(record_value(found[0], extra_column, source=picker.get("path")), expected, extra_limit):
                 raise RegistryError(f"Existing {column}={value} has a different {extra_column}; review this record")
     return found[0] if found else None
 
@@ -202,8 +246,8 @@ class ConnectedRunner:
             raise RegistryError(error or f"APM HTTP {result.status_code}")
         return parsed
 
-    async def lookup(self, picker, fresh=False):
-        key = ("lookup", picker["path"], json.dumps(picker["query"], sort_keys=True))
+    async def lookup(self, picker, fresh=False, include_inactive=False):
+        key = ("lookup", picker["path"], json.dumps(picker["query"], sort_keys=True), bool(include_inactive))
         cached = None if fresh else self.cache.get(key)
         if cached is not None:
             return cached
@@ -264,7 +308,7 @@ class ConnectedRunner:
         eligible = []
         for record in all_records:
             active = active_flags.find_field(list(record))
-            if active and active_flags.meaning(active, record[active]) is False:
+            if not include_inactive and active and active_flags.meaning(active, record[active]) is False:
                 continue
             eligible.append(record)
         self.cache.put(key, eligible)
@@ -604,7 +648,8 @@ class ConnectedRunner:
                 manifests = [{"key": str(uuid4()), "links": {}} for _ in rows]
             if not rows:
                 raise RegistryError("No rows available for this screen")
-            bodies = []
+            bodies, ids_for_row = [], []
+            dependency_display_names = sorted(set(dependency_names) - set(bindings) - set(external))
             for index, (row, manifest) in enumerate(zip(rows, manifests)):
                 if self.replay and set(manifest["links"]) != set(bindings):
                     raise RegistryError("Stored relationships differ from the current screen contract")
@@ -674,6 +719,7 @@ class ConnectedRunner:
                 body_fields = ctx["fields"] + [{"field_name": n, "primary_key": True}
                                                for n in op["schema"].get("properties", {}) if norm(n) == own_id]
                 bodies.append(build_body(op, row, body_fields, self.session().header, ids, omitted))
+                ids_for_row.append(dict(ids))
             saved_rows = []
             existing, existing_picker = [], None
             if getattr(self.request, "target_policy", "fresh") == "reuse_existing" and not self.replay:
@@ -688,6 +734,10 @@ class ConnectedRunner:
                     response = {"Id": record_value(found, existing_picker["id"], source=existing_picker["path"])}
                 else:
                     await run_store.write_intent(self.request.profile.id, self.storage["run_id"], sid, manifest["key"])
+                    # Keep what reconcile needs if the answer is lost or the ID cannot be matched afterwards.
+                    await reconcile.record_pending(
+                        self.request.profile.id, self.storage["run_id"], sid, manifest, row, ctx, node,
+                        ids_for_row[index], dependency_display_names)
                     self.pending_write = True
                     try:
                         response = await self.call(op, body=body, save=True)
@@ -700,9 +750,12 @@ class ConnectedRunner:
                     if not getattr(self.registry, "pickers", None):
                         await self.registry.load_pickers()
                     picker = self.registry.screen_picker(node["save_path"])
-                    found = match_record(await self.lookup(picker, fresh=True), row, ctx["fields"], picker, sid, self.owners)
+                    try:
+                        found = match_record(await self.lookup(picker, fresh=True), row, ctx["fields"], picker, sid, self.owners)
+                    except RegistryError as exc:
+                        raise RegistryError(f"{exc}. The row was already saved in the ERP; call POST /apm/reconcile for this profile to adopt it.") from exc
                     if found is None:
-                        raise RegistryError("ERP saved the row but its ID is unavailable; reconcile before retrying")
+                        raise RegistryError("ERP saved the row but its ID is unavailable; call POST /apm/reconcile for this profile before retrying")
                     rid = record_value(found, picker["id"], source=picker["path"])
                 if rid in (None, "") or isinstance(rid, bool):
                     raise RegistryError("ERP saved the row but returned an invalid ID")
@@ -905,7 +958,7 @@ class ConnectedRunner:
             async with run_store.connected_profile_lock(self.request.profile.id):
                 await profiles_service.bind_apm_target(self.request.profile.id, self.context)
                 await read_target_sql_record(self.session(), None, None, None, verify_only=True)
-                await run_store.assert_no_uncertain_write(self.request.profile.id)
+                await reconcile.assert_clear(self.request.profile.id)
                 await self._run_bound(contexts)
         except Exception as exc:
             self.job.fail(str(exc))

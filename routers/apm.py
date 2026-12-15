@@ -7,7 +7,7 @@ sends that id (X-Apm-Session) with every /save-row, and the server attaches the 
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel
 
-from service import apm_auth, apm_readiness, apm_targets
+from service import apm_auth, apm_readiness, apm_targets, reconcile
 
 router = APIRouter(prefix="/apm", tags=["apm"])
 
@@ -128,3 +128,15 @@ async def readiness(module: str | None = None) -> dict:
 @router.post("/readiness/check", summary="Check screens against APM in the background (one screen, one module or all). Returns at once")
 async def readiness_check(body: ReadinessCheckBody) -> dict:
     return await apm_readiness.start_check(body.module or None, body.screen_id or None, body.force, body.only_unchecked)
+
+class ReconcileBody(BaseModel):
+    profile_id: str
+    discard: bool = False   # release the lock without adopting anything (after checking the ERP by hand)
+
+
+@router.post("/reconcile", summary="Settle an ERP write whose result was not confirmed, and release the profile lock")
+async def reconcile_write(body: ReconcileBody, x_apm_session: str | None = Header(default=None)) -> dict:
+    try:
+        return await reconcile.reconcile(body.profile_id, x_apm_session, discard=body.discard)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=str(e))

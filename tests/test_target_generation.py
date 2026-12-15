@@ -227,6 +227,8 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             ("service.target_generation.run_store.connected_profile_lock", lambda p: _AsyncContext(None)),
             ("service.target_generation.profiles_service.bind_apm_target", AsyncMock()),
             ("service.target_generation.run_store.assert_no_uncertain_write", AsyncMock()),
+            ("service.target_generation.reconcile.assert_clear", AsyncMock()),
+            ("service.target_generation.reconcile.record_pending", AsyncMock()),
             ("service.target_generation.run_store.confirmed_screen_rows", AsyncMock(return_value=[])),
         ):
             patcher = patch(name, replacement)
