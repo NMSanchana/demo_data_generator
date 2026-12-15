@@ -28,6 +28,10 @@ ALTER TABLE ddpa_profiles ADD COLUMN IF NOT EXISTS db_status       TEXT NOT NULL
 ALTER TABLE ddpa_profiles ADD COLUMN IF NOT EXISTS db_error        TEXT;
 ALTER TABLE ddpa_profiles ADD COLUMN IF NOT EXISTS db_created_at   TIMESTAMPTZ;
 ALTER TABLE ddpa_profiles ADD COLUMN IF NOT EXISTS current_version INT;
+-- A profile owns one manually provisioned ERP database. Never stores credentials.
+ALTER TABLE ddpa_profiles ADD COLUMN IF NOT EXISTS apm_binding JSONB;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_ddpa_profile_apm_database ON ddpa_profiles
+    ((apm_binding->>'api_host'), (apm_binding->>'database')) WHERE apm_binding IS NOT NULL;
 
 -- Applicability rules
 CREATE TABLE IF NOT EXISTS ddpa_rules (

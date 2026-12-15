@@ -33,6 +33,7 @@ def outcome(ok: int, failed: int) -> str:
 
 _EVENTS_SQL = """
 SELECT r.id, COALESCE(r.seq_no, r.version_no) AS seq_no, r.mode, r.domain, r.geography,
+       r.status AS run_status, r.params->>'connected_job_id' AS connected_job_id,
        r.started_at, r.finished_at, (r.params->>'duration_seconds')::float AS duration_seconds
 FROM dd_runs r
 WHERE ($1::bigint[] IS NULL OR r.id = ANY($1::bigint[]))
@@ -40,7 +41,7 @@ ORDER BY COALESCE(r.seq_no, r.version_no)
 """
 
 _LINKS_SQL = """
-SELECT s.run_id, s.screen, s.screen_id, s.message, s.rows_added,
+SELECT s.run_id, s.screen, s.screen_id, s.message, s.rows_added, s.status AS screen_status,
        COALESCE(s.action, CASE WHEN s.status = 'ok' THEN 'new_version' ELSE 'failed' END) AS action,
        v.version_no
 FROM dd_run_screens s LEFT JOIN dd_screen_versions v ON v.id = s.screen_version_id
@@ -62,6 +63,7 @@ async def _event_summaries(conn, run_ids: list[int] | None) -> list[dict]:
             "screen_key": profile_db.screen_key(s["screen_id"], s["screen"]),
             "screen_id": s["screen_id"],
             "action": s["action"],
+            "status": s["screen_status"],
             "version_no": s["version_no"],
             "rows_added": int(s["rows_added"] or 0),
             "message": s["message"],
@@ -72,18 +74,18 @@ async def _event_summaries(conn, run_ids: list[int] | None) -> list[dict]:
         n_new = sum(1 for x in screens if x["action"] == "new_version")
         n_app = sum(1 for x in screens if x["action"] == "appended")
         n_reused = sum(1 for x in screens if x["action"] == "reused")
-        n_failed = sum(1 for x in screens if x["action"] == "failed")
+        n_failed = sum(1 for x in screens if x["action"] == "failed" or x["status"] == "error")
         out.append({
             **dict(e),
             "screens": screens,
             "screens_total": len(screens),
-            "screens_ok": n_new + n_app,
+            "screens_ok": sum(1 for x in screens if x["action"] in ("new_version", "appended") and x["status"] != "error"),
             "screens_failed": n_failed,
             "screens_new_version": n_new,
             "screens_appended": n_app,
             "screens_reused": n_reused,
             "rows_added": sum(x["rows_added"] for x in screens),
-            "status": outcome(n_new + n_app, n_failed),
+            "status": e["run_status"] if e["connected_job_id"] else outcome(n_new + n_app, n_failed),
         })
     return out
 

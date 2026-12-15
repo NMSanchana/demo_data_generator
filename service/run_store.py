@@ -24,6 +24,8 @@ The two databases cannot share a transaction; if the mirror fails the data is sa
 
 import json
 import logging
+import hashlib
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 import asyncpg
@@ -71,11 +73,20 @@ async def _link(conn: asyncpg.Connection, run_id: int, r, screen_version_id: int
 
 
 async def _insert_rows(conn: asyncpg.Connection, run_screen_id: int, run_id: int, screen: str,
-                       screen_version_id: int, start_index: int, rows: list[dict]) -> None:
+                       screen_version_id: int, start_index: int, rows: list[dict], manifests=None,
+                       confirmations=None, context=None) -> None:
+    if manifests and len(manifests) != len(rows):
+        raise ValueError("Portable row references do not match the stored rows")
     await conn.executemany(
-        "INSERT INTO dd_rows (run_screen_id, run_id, screen, row_index, data, screen_version_id) "
-        "VALUES ($1, $2, $3, $4, $5::jsonb, $6)",
-        [(run_screen_id, run_id, screen, start_index + i, row, screen_version_id) for i, row in enumerate(rows)],
+        "INSERT INTO dd_rows (run_screen_id, run_id, screen, row_index, data, screen_version_id, replay_manifest, "
+        "erp_id, push_status, push_context, push_target, pushed_at) "
+        "VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7::jsonb, $8::jsonb, $9, $10::jsonb, $11, "
+        "CASE WHEN $9::text='saved' THEN NOW() ELSE NULL END)",
+        [(run_screen_id, run_id, screen, start_index + i, row, screen_version_id,
+          manifests[i] if manifests else None,
+          confirmations[i]["erp_id"] if confirmations else None,
+          "saved" if confirmations else None, context if confirmations else None,
+          context["database"] if confirmations else None) for i, row in enumerate(rows)],
     )
 
 
@@ -86,10 +97,17 @@ async def _save(conn: asyncpg.Connection, meta: dict, results: list) -> dict:
     async with conn.transaction():
         await conn.execute("SELECT pg_advisory_xact_lock($1)", _ADVISORY_LOCK_KEY)
 
-        seq_no = await conn.fetchval(
+        checkpoint = meta.get("checkpoint_run_id")
+        if checkpoint:
+            prior = await conn.fetchrow("SELECT seq_no, params FROM dd_runs WHERE id = $1", checkpoint)
+            if not prior or (_as_json(prior["params"]) or {}).get("connected_job_id") != meta.get("connected_job_id"):
+                raise ValueError("Checkpoint does not belong to this connected job")
+            seq_no, run_id = prior["seq_no"], checkpoint
+        else:
+            seq_no = await conn.fetchval(
             "SELECT GREATEST(COALESCE(MAX(seq_no), 0), COALESCE(MAX(version_no), 0)) + 1 FROM dd_runs"
-        )
-        run_id = await conn.fetchval(
+            )
+            run_id = await conn.fetchval(
             """
             INSERT INTO dd_runs (version_no, seq_no, status, is_current, top_up, domain, subdomain, geography,
                                  resolved_geography, mode, seed,
@@ -101,6 +119,10 @@ async def _save(conn: asyncpg.Connection, meta: dict, results: list) -> dict:
             meta.get("resolved_geography"), mode, meta.get("seed"),
             meta.get("row_count"),
             {
+                "connected_job_id": meta.get("connected_job_id"),
+                "target_context": meta.get("target_context"),
+                "dependency_plan": meta.get("dependency_plan"),
+                "replay_run_id": meta.get("replay_run_id"),
                 "features": [r.feature_id for r in results if r.feature_id],
                 # Real wall-clock time of the request. started_at/finished_at cannot show this: both come from
                 # NOW(), which Postgres freezes at the start of the transaction.
@@ -117,6 +139,12 @@ async def _save(conn: asyncpg.Connection, meta: dict, results: list) -> dict:
         for r in results:
             key = _key_of(r)
             rows = r.rows or []
+            confirmations = getattr(r, "push_results", []) if meta.get("erp_first") else None
+            if meta.get("erp_first") and rows and not r.reused:
+                if (len(confirmations) != len(rows) or any(
+                        p.get("status") != "saved" or p.get("erp_id") in (None, "")
+                        or isinstance(p.get("erp_id"), bool) for p in confirmations)):
+                    raise ValueError("Only ERP-confirmed rows can enter this profile dataset")
             base = {"screen": r.screen, "screen_key": key, "screen_id": r.screen_id}
 
             # 1. a parent that was only reused: point at its current version, copy nothing
@@ -127,7 +155,10 @@ async def _save(conn: asyncpg.Connection, meta: dict, results: list) -> dict:
                 if cur is None:
                     logger.warning("run_store: reused screen %s has no stored version; not recorded", r.screen)
                     continue
-                await _link(conn, run_id, r, cur["id"], "reused", "ok", r.message, 0)
+                link_id = await _link(conn, run_id, r, cur["id"], "reused", "ok", r.message, 0)
+                if meta.get("erp_first"):
+                    ids = [p["row_id"] for p in r.push_results]
+                    await conn.execute("UPDATE dd_run_screens SET reused_row_ids=$2::jsonb WHERE id=$1", link_id, ids)
                 outcomes.append({**base, "action": "reused", "version_no": cur["version_no"], "rows_added": 0,
                                  "total_rows": cur["row_count"], "message": r.message})
                 continue
@@ -136,13 +167,25 @@ async def _save(conn: asyncpg.Connection, meta: dict, results: list) -> dict:
             #    version (if any) stays current
             if r.status != "ok" or not rows:
                 message = r.message if r.status != "ok" else "No rows were produced, so nothing was stored for this screen."
-                await _link(conn, run_id, r, None, "failed", "error", message, 0)
+                updated = "UPDATE 0"
+                if meta.get("erp_first"):
+                    updated = await conn.execute(
+                        "UPDATE dd_run_screens SET status='error', message=$3 WHERE run_id=$1 AND screen_id=$2",
+                        run_id, r.screen_id, message)
+                if updated == "UPDATE 0":
+                    await _link(conn, run_id, r, None, "failed", "error", message, 0)
                 outcomes.append({**base, "action": "failed", "version_no": None, "rows_added": 0,
                                  "total_rows": None, "message": message})
                 continue
 
             # 3. generated rows: append to the current version ("add rows"), or create the next version
             target = touched.get(key)           # the same screen twice in one event: the second one adds to the first
+            if target is None and meta.get("erp_first"):
+                cur = await conn.fetchrow(
+                    "SELECT v.id, v.version_no FROM dd_screen_versions v JOIN dd_run_screens s ON s.screen_version_id=v.id "
+                    "WHERE v.screen_key=$1 AND s.run_id=$2 AND s.action<>'reused' ORDER BY s.id DESC LIMIT 1", key, run_id)
+                if cur:
+                    target = dict(cur)
             if target is None and add_mode:
                 cur = await conn.fetchrow(
                     "SELECT id, version_no FROM dd_screen_versions WHERE screen_key = $1 AND is_current", key
@@ -155,13 +198,24 @@ async def _save(conn: asyncpg.Connection, meta: dict, results: list) -> dict:
                 start_index = (await conn.fetchval(
                     "SELECT COALESCE(MAX(row_index), -1) + 1 FROM dd_rows WHERE screen_version_id = $1", sv_id
                 )) or 0
-                run_screen_id = await _link(conn, run_id, r, sv_id, "appended", "ok", r.message, len(rows))
+                prior_link = None
+                if meta.get("erp_first"):
+                    prior_link = await conn.fetchrow(
+                        "SELECT id, action FROM dd_run_screens WHERE run_id=$1 AND screen_version_id=$2 "
+                        "AND action<>'reused' ORDER BY id DESC LIMIT 1", run_id, sv_id)
+                if prior_link:
+                    run_screen_id = prior_link["id"]
+                    await conn.execute(
+                        "UPDATE dd_run_screens SET row_count=row_count+$2, rows_added=rows_added+$2 WHERE id=$1",
+                        run_screen_id, len(rows))
+                else:
+                    run_screen_id = await _link(conn, run_id, r, sv_id, "appended", "ok", r.message, len(rows))
                 total_rows = await conn.fetchval(
                     "UPDATE dd_screen_versions SET row_count = row_count + $2, fields = $3::jsonb, apm_ready = $4, "
                     "updated_at = NOW() WHERE id = $1 RETURNING row_count",
                     sv_id, len(rows), r.fields or [], bool(r.apm_ready),
                 )
-                action = "appended"
+                action = prior_link["action"] if prior_link else "appended"
             else:
                 version_no = await conn.fetchval(
                     "SELECT COALESCE(MAX(version_no), 0) + 1 FROM dd_screen_versions WHERE screen_key = $1", key
@@ -184,7 +238,12 @@ async def _save(conn: asyncpg.Connection, meta: dict, results: list) -> dict:
                 start_index, total_rows, action = 0, len(rows), "new_version"
                 target = {"id": sv_id, "version_no": version_no}
 
-            await _insert_rows(conn, run_screen_id, run_id, r.screen, sv_id, start_index, rows)
+            await _insert_rows(conn, run_screen_id, run_id, r.screen, sv_id, start_index, rows,
+                               getattr(r, "row_manifest", None), confirmations, meta.get("target_context"))
+            if meta.get("erp_first"):
+                # Same transaction as the confirmed row: a crash cannot clear the
+                # uncertain-write guard without storing the accepted ERP data.
+                await conn.execute("UPDATE dd_runs SET params=params - 'pending_write' WHERE id=$1", run_id)
             rows_saved += len(rows)
             touched[key] = target
             outcomes.append({**base, "action": action, "version_no": version_no, "rows_added": len(rows),
@@ -193,6 +252,9 @@ async def _save(conn: asyncpg.Connection, meta: dict, results: list) -> dict:
         n_ok = sum(1 for o in outcomes if o["action"] in ("new_version", "appended"))
         n_failed = sum(1 for o in outcomes if o["action"] == "failed")
         status = stats_service.outcome(n_ok, n_failed)
+        if meta.get("connected_job_id"):
+            status = "running"
+            await conn.execute("UPDATE dd_runs SET finished_at = NULL WHERE id = $1", run_id)
         await conn.execute("UPDATE dd_runs SET status = $2 WHERE id = $1", run_id, status)
 
     return {
@@ -269,6 +331,150 @@ async def _profile_pool(profile_id: str):
     if not profile or profile.get("db_status") != "ready":
         return None
     return await profile_db.get_profile_pool(profile.get("db_name") or profile_db.db_name_for(profile_id))
+
+
+async def is_connected_row(profile_id: str, row_id=None, screen_id=None, screen=None, row=None) -> bool:
+    """Keep connected checkpoints out of the legacy fuzzy/manual save path."""
+    pool = await _profile_pool(profile_id)
+    if pool is None:
+        raise RuntimeError("Cannot check row provenance: profile database unavailable")
+    async with pool.acquire() as conn:
+        return bool(await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM dd_rows r JOIN dd_runs g ON g.id=r.run_id "
+            "JOIN dd_run_screens s ON s.id=r.run_screen_id "
+            "WHERE g.params->>'connected_job_id' IS NOT NULL AND "
+            "(($1::bigint IS NOT NULL AND r.id=$1) OR ($1::bigint IS NULL AND "
+            "(s.screen_id=$2 OR s.screen=$3) AND r.data=$4::jsonb)))",
+            row_id, screen_id, screen, row))
+
+
+async def connected_rows(profile_id: str, run_id: int, screen_id: str) -> list[dict]:
+    pool = await _profile_pool(profile_id)
+    if pool is None:
+        raise RuntimeError("Profile database unavailable")
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT r.id, r.data FROM dd_rows r JOIN dd_run_screens s ON s.id=r.run_screen_id "
+            "WHERE r.run_id=$1 AND s.screen_id=$2 ORDER BY r.row_index", run_id, screen_id)
+    return [{"id": row["id"], "data": row["data"]} for row in rows]
+
+
+@asynccontextmanager
+async def connected_profile_lock(profile_id: str):
+    """Serialize a profile's ERP writes across workers, not just local commits."""
+    key = int.from_bytes(hashlib.sha256(("erp:" + profile_id).encode()).digest()[:8], "big", signed=True)
+    async with get_pool().acquire() as conn:
+        acquired = await conn.fetchval("SELECT pg_try_advisory_lock($1)", key)
+        if not acquired:
+            raise ValueError("This profile already has a connected generation in progress")
+        try:
+            yield
+        finally:
+            await conn.execute("SELECT pg_advisory_unlock($1)", key)
+
+
+async def assert_no_uncertain_write(profile_id: str):
+    pool = await _profile_pool(profile_id)
+    if pool is None:
+        return
+    async with pool.acquire() as conn:
+        run = await conn.fetchval("SELECT id FROM dd_runs WHERE params ? 'pending_write' ORDER BY id DESC LIMIT 1")
+    if run:
+        raise ValueError(f"Run {run} has an unconfirmed ERP write. Reconcile it before generating again; do not blindly retry.")
+
+
+async def write_intent(profile_id: str, run_id: int, screen_id: str, row_key: str, erp_id=None):
+    """Recovery metadata only, NOT generated row data or an API response."""
+    pool = await _profile_pool(profile_id)
+    if pool is None:
+        raise RuntimeError("Profile database unavailable; ERP save was not attempted")
+    async with pool.acquire() as conn:
+        result = await conn.execute("UPDATE dd_runs SET params=params || $2::jsonb WHERE id=$1",
+                                    run_id, {"pending_write": {"screen_id": screen_id, "key": row_key, "erp_id": erp_id}})
+        if result != "UPDATE 1":
+            raise RuntimeError("Cannot record ERP write intent")
+
+
+async def confirmed_screen_rows(profile_id: str, screen_id: str, context: dict) -> list[dict]:
+    """Only immutable, confirmed rows from the same profile/target/permission scope."""
+    pool = await _profile_pool(profile_id)
+    if pool is None:
+        return []
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT r.id, r.data, r.erp_id, r.replay_manifest, v.version_no FROM dd_rows r "
+            "JOIN dd_screen_versions v ON v.id=r.screen_version_id "
+            "WHERE UPPER(v.screen_id)=$1 AND v.is_current AND r.push_status='saved' "
+            "AND r.erp_id IS NOT NULL AND NOT r.edited "
+            "AND r.push_context->>'profile_id'=$2 "
+            "AND lower(r.push_context->>'api_host')=lower($3) "
+            "AND lower(r.push_context->>'database')=lower($4) "
+            "AND r.push_context->>'identity'=$5 ORDER BY r.row_index",
+            screen_id.upper(), profile_id, context["api_host"], context["database"], context["identity"])
+    return [dict(r) for r in rows if r["replay_manifest"] and r["replay_manifest"].get("key")]
+
+
+async def replay_dataset(profile_id: str, run_id: int) -> dict:
+    """Read an exact, completed snapshot; legacy rows cannot safely infer parent links."""
+    bundle = await get_bundle(profile_id, run_id)
+    if not bundle or bundle.get("run_status") != "completed" or not bundle.get("dependency_plan"):
+        raise ValueError("Choose a completed dependency-first run with portable parent references")
+    screens = {s["screen_id"]: s for s in bundle["screens"] if s.get("rows")}
+    order = bundle["dependency_plan"]["order"]
+    if set(screens) != set(order):
+        raise ValueError("Stored run is incomplete; one or more dependency screens are missing")
+    seen = set()
+    for sid in order:
+        screen = screens[sid]
+        manifests = screen.get("row_manifest") or []
+        if len(manifests) != len(screen["rows"]):
+            raise ValueError(f"{screen['screen']}: stored parent references are missing")
+        for manifest in manifests:
+            if not manifest or not manifest.get("key") or (sid, manifest["key"]) in seen:
+                raise ValueError("Stored row keys are missing or duplicated")
+            bindings = bundle["dependency_plan"]["screens"][sid]["bindings"]
+            if set(manifest.get("links", {})) != set(bindings):
+                raise ValueError("Stored row relationships do not match the dependency plan")
+            external = bundle["dependency_plan"]["screens"][sid].get("external", {})
+            if set(manifest.get("external", {})) != set(external):
+                raise ValueError("Stored ERP lookup references do not match the dependency plan")
+            for linked, ref in manifest.get("external", {}).items():
+                if ref.get("field") != external[linked]["key_field"] or ref.get("value") in (None, ""):
+                    raise ValueError("Stored ERP lookup reference has no portable business key")
+            for linked, ref in manifest.get("links", {}).items():
+                if ref.get("screen_id") != bindings[linked]["screen_id"]:
+                    raise ValueError("Stored row points to the wrong parent screen")
+                if (ref.get("screen_id"), ref.get("key")) not in seen:
+                    raise ValueError("Stored dependency is missing or is not before its child")
+            seen.add((sid, manifest["key"]))
+    return {"plan": bundle["dependency_plan"], "screens": screens}
+
+
+async def connected_push_state(profile_id: str, row_id: int, status: str, context: dict, message=None):
+    """Durable progress only. Pending means reconcile against ERP before any retry."""
+    if status not in {"pending", "saved", "failed", "unknown"}:
+        raise ValueError("Invalid connected push status")
+    pool = await _profile_pool(profile_id)
+    if pool is None:
+        raise RuntimeError("Profile database unavailable; push was stopped")
+    async with pool.acquire() as conn:
+        updated = await conn.execute(
+            "UPDATE dd_rows SET push_status=$2, push_message=$3, push_target=$4, "
+            "push_context=$5::jsonb, pushed_at=NOW() WHERE id=$1",
+            row_id, status, str(message)[:1000] if message else None, context["database"], context)
+        if updated != "UPDATE 1":
+            raise RuntimeError("Could not checkpoint the row; push was stopped")
+
+
+async def finish_connected_run(profile_id: str, run_id: int, status: str, logs: list):
+    pool = await _profile_pool(profile_id)
+    if pool is None:
+        raise RuntimeError("Profile database unavailable")
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE dd_runs SET status=$2, finished_at=NOW(), params=params || $3::jsonb WHERE id=$1",
+            run_id, status, {"logs": logs})
+    await stats_service.sync_profile(profile_id, [run_id], audit_new=False)
 
 
 async def stored_screen_info(profile_id: str) -> dict[str, dict]:
@@ -922,6 +1128,7 @@ SELECT r.id,
        (COALESCE(r.seq_no, r.version_no) = (SELECT MAX(COALESCE(seq_no, version_no)) FROM dd_runs)) AS is_current,
        r.top_up, r.domain, r.subdomain, r.geography, r.resolved_geography,
        r.mode, r.seed, r.note, r.started_at, r.finished_at,
+       (r.status = 'completed' AND r.params->'dependency_plan'->>'version' = '1') AS replayable,
        (r.params->>'duration_seconds')::float AS duration_seconds,
        COUNT(s.id) AS screens,
        COUNT(s.id) FILTER (WHERE s.status = 'ok' AND COALESCE(s.action, 'new_version') <> 'reused') AS ok_screens,
@@ -980,13 +1187,45 @@ async def list_all_runs(limit: int | None = None) -> list[dict]:
 
 # ══ bundles (downloads) ═══════════════════════════════════════════════════════
 
-def _screen_entry(v, rows: list) -> dict:
+def _screen_entry(v, rows: list, manifests: list | None = None) -> dict:
     return {
         "screen": v["screen"], "screen_id": v["screen_id"], "module": v["module"], "kms_module": v["kms_module"],
         "feature_id": v["feature_id"], "feature_name": v["feature_name"], "status": v["status"],
         "apm_ready": v["apm_ready"], "version_no": v["version_no"], "is_current": v["is_current"],
         "fields": _as_json(v["fields"]) or [], "row_count": len(rows), "rows": rows,
+        "row_manifest": manifests or [],
     }
+
+
+def order_portable_screens(screens: list[dict]) -> tuple[list[dict], bool]:
+    """Order a current bundle by stored references; flag incomplete/mixed-version datasets."""
+    indexed = {s["screen_id"]: s for s in screens}
+    keys, needs = set(), {sid: set() for sid in indexed}
+    if not screens or len(indexed) != len(screens):
+        return screens, False
+    for sid, screen in indexed.items():
+        manifests = screen.get("row_manifest") or []
+        if len(manifests) != len(screen["rows"]):
+            return screens, False
+        for m in manifests:
+            if not m or not m.get("key") or (sid, m["key"]) in keys:
+                return screens, False
+            keys.add((sid, m["key"]))
+    for sid, screen in indexed.items():
+        for m in screen["row_manifest"]:
+            for ref in m.get("links", {}).values():
+                parent = ref.get("screen_id")
+                if (parent, ref.get("key")) not in keys:
+                    return screens, False
+                needs[sid].add(parent)
+    order, done = [], set()
+    while len(done) < len(indexed):
+        ready = [sid for sid in indexed if sid not in done and needs[sid] <= done]
+        if not ready:
+            return screens, False
+        order.extend(indexed[sid] for sid in ready)
+        done.update(ready)
+    return order, True
 
 
 async def get_bundle(profile_id: str, run_id: int) -> dict | None:
@@ -1009,12 +1248,17 @@ async def get_bundle(profile_id: str, run_id: int) -> dict | None:
             run_id,
         )
         rows = await conn.fetch(
-            "SELECT run_screen_id, data FROM dd_rows WHERE run_id = $1 ORDER BY run_screen_id, row_index", run_id
+            "SELECT s.id AS run_screen_id, r.data, r.replay_manifest FROM dd_run_screens s JOIN dd_rows r "
+            "ON (r.run_screen_id=s.id OR (s.action='reused' AND r.id IN "
+            "(SELECT jsonb_array_elements_text(COALESCE(s.reused_row_ids, '[]'::jsonb))::bigint))) "
+            "WHERE s.run_id=$1 ORDER BY s.id, r.row_index", run_id
         )
 
     rows_by_screen: dict[int, list] = {}
+    manifests_by_screen: dict[int, list] = {}
     for r in rows:
-        rows_by_screen.setdefault(r["run_screen_id"], []).append(r["data"])
+        rows_by_screen.setdefault(r["run_screen_id"], []).append(_as_json(r["data"]))
+        manifests_by_screen.setdefault(r["run_screen_id"], []).append(_as_json(r["replay_manifest"]))
 
     version = {k: run[k] for k in (
         "top_up", "domain", "subdomain", "geography", "resolved_geography",
@@ -1028,7 +1272,9 @@ async def get_bundle(profile_id: str, run_id: int) -> dict | None:
     version["tokens"] = (run["params"] or {}).get("tokens")
     return {
         "format": "demo-data-bundle",
-        "format_version": 1,
+        "format_version": 3 if (_as_json(run["params"]) or {}).get("dependency_plan") else 1,
+        "run_status": run["status"],
+        "dependency_plan": (_as_json(run["params"]) or {}).get("dependency_plan"),
         "exported_at": datetime.now(timezone.utc),
         "profile": {"id": profile["id"], "name": profile.get("name")},
         "version": version,
@@ -1040,6 +1286,7 @@ async def get_bundle(profile_id: str, run_id: int) -> dict | None:
                 "action": s["action"], "screen_version_no": s["screen_version_no"], "rows_added": s["rows_added"],
                 "fields": s["fields"], "row_count": len(rows_by_screen.get(s["id"], [])),
                 "rows": rows_by_screen.get(s["id"], []),
+                "row_manifest": manifests_by_screen.get(s["id"], []),
             }
             for s in screens
         ],
@@ -1053,6 +1300,12 @@ async def _version_rows(conn: asyncpg.Connection, screen_version_id: int) -> lis
     return [_as_json(r["data"]) for r in rows]
 
 
+async def _version_manifests(conn: asyncpg.Connection, screen_version_id: int) -> list:
+    rows = await conn.fetch("SELECT replay_manifest FROM dd_rows WHERE screen_version_id=$1 ORDER BY row_index",
+                            screen_version_id)
+    return [_as_json(r["replay_manifest"]) for r in rows]
+
+
 async def get_screen_version_bundle(profile_id: str, screen_version_id: int) -> dict | None:
     """One version of one screen, with all its rows (including rows added later), or None."""
     profile = await profiles_service.get_profile(profile_id)
@@ -1064,13 +1317,14 @@ async def get_screen_version_bundle(profile_id: str, screen_version_id: int) -> 
         if v is None:
             return None
         rows = await _version_rows(conn, screen_version_id)
+        manifests = await _version_manifests(conn, screen_version_id)
     return {
         "format": "demo-data-bundle",
         "format_version": 2,
         "scope": "screen_version",
         "exported_at": datetime.now(timezone.utc),
         "profile": {"id": profile["id"], "name": profile.get("name")},
-        "screens": [_screen_entry(v, rows)],
+        "screens": [_screen_entry(v, rows, manifests)],
     }
 
 
@@ -1084,11 +1338,15 @@ async def get_current_bundle(profile_id: str) -> dict | None:
         versions = await conn.fetch(
             "SELECT * FROM dd_screen_versions WHERE is_current ORDER BY module NULLS LAST, screen"
         )
-        screens = [_screen_entry(v, await _version_rows(conn, v["id"])) for v in versions]
+        screens = [_screen_entry(v, await _version_rows(conn, v["id"]), await _version_manifests(conn, v["id"]))
+                   for v in versions]
+    screens, portable = order_portable_screens(screens)
     return {
         "format": "demo-data-bundle",
         "format_version": 2,
         "scope": "current",
+        "portable_dependencies_complete": portable,
+        "dependency_order": [s["screen_id"] for s in screens] if portable else [],
         "exported_at": datetime.now(timezone.utc),
         "profile": {"id": profile["id"], "name": profile.get("name")},
         "screens": screens,

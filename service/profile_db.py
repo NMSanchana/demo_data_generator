@@ -122,6 +122,7 @@ CREATE INDEX IF NOT EXISTS ix_dd_run_screens_run ON dd_run_screens(run_id);
 ALTER TABLE dd_run_screens ADD COLUMN IF NOT EXISTS screen_version_id BIGINT REFERENCES dd_screen_versions(id) ON DELETE SET NULL;
 ALTER TABLE dd_run_screens ADD COLUMN IF NOT EXISTS action            TEXT;   -- new_version | appended | failed | reused
 ALTER TABLE dd_run_screens ADD COLUMN IF NOT EXISTS rows_added        INT NOT NULL DEFAULT 0;
+ALTER TABLE dd_run_screens ADD COLUMN IF NOT EXISTS reused_row_ids    JSONB;
 CREATE INDEX IF NOT EXISTS ix_dd_run_screens_version ON dd_run_screens (screen_version_id);
 
 -- Every generated row, tagged with its screen version; the values are one JSONB block.
@@ -147,6 +148,9 @@ ALTER TABLE dd_rows ADD COLUMN IF NOT EXISTS push_status  TEXT;
 ALTER TABLE dd_rows ADD COLUMN IF NOT EXISTS push_message TEXT;
 ALTER TABLE dd_rows ADD COLUMN IF NOT EXISTS pushed_at    TIMESTAMPTZ;
 ALTER TABLE dd_rows ADD COLUMN IF NOT EXISTS push_target  TEXT;      -- the APM database the row went to
+ALTER TABLE dd_rows ADD COLUMN IF NOT EXISTS push_context JSONB;     -- target identity only; no credentials/responses
+ALTER TABLE dd_rows ADD COLUMN IF NOT EXISTS replay_manifest JSONB;  -- portable row key and parent references; no ERP IDs
+ALTER TABLE dd_rows ADD COLUMN IF NOT EXISTS erp_id JSONB;           -- confirmed ID, scoped by push_context
 ALTER TABLE dd_rows ADD COLUMN IF NOT EXISTS source       TEXT;      -- NULL = generated | 'edited' = changed by hand | 'manual' = added by hand
 CREATE INDEX IF NOT EXISTS ix_dd_rows_push ON dd_rows (screen_version_id, push_status);
 

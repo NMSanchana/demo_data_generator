@@ -39,6 +39,28 @@ async def get_profile(profile_id: str) -> dict | None:
         return dict(row) if row else None
 
 
+async def bind_apm_target(profile_id: str, context: dict) -> dict:
+    """First connected run claims the target; later runs cannot silently move it."""
+    binding = {"api_host": str(context.get("api_host") or "").strip().rstrip("/").lower(),
+               "database": str(context.get("database") or "").strip().casefold()}
+    if not all(binding.values()):
+        raise ValueError("Connect to a named APM database before generating")
+    async with get_pool().acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", 7_411_004)
+            row = await conn.fetchrow("SELECT apm_binding FROM ddpa_profiles WHERE id=$1 FOR UPDATE", profile_id)
+            if row is None:
+                raise ValueError("Save the profile before connecting its ERP database")
+            if row["apm_binding"] and row["apm_binding"] != binding:
+                raise ValueError("This profile is bound to another APM server/database. Reconnect to its original target.")
+            other = await conn.fetchval(
+                "SELECT id FROM ddpa_profiles WHERE apm_binding=$1::jsonb AND id<>$2", binding, profile_id)
+            if other:
+                raise ValueError("This ERP database already belongs to another profile. Choose a separate target database.")
+            await conn.execute("UPDATE ddpa_profiles SET apm_binding=$2::jsonb WHERE id=$1", profile_id, binding)
+    return binding
+
+
 def _snapshot(row: dict | None) -> dict | None:
     return None if row is None else {k: row.get(k) for k in PROFILE_FIELDS}
 
