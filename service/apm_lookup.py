@@ -20,6 +20,8 @@ If a parent cannot be found this way, add its read call to KNOWN_LOOKUPS below (
 
 import json
 import logging
+import asyncio
+import os
 import re
 import time
 
@@ -40,6 +42,95 @@ CACHE_SECONDS = 600
 # "<Parent>Id" field (normalised, lower case, no punctuation); value = {"method": "GET"|"POST", "path": "/SkillDomain/GetSkillDomains"}.
 # Example:  "domain": {"method": "GET", "path": "/SkillDomain/GetSkillDomains"}
 KNOWN_LOOKUPS: dict[str, dict] = {}
+
+
+def target_sql_settings(session):
+    """No database env setting: only the authenticated APM session selects it."""
+    if os.getenv("ERP_SQL_ENABLED", "false").lower() != "true":
+        return None
+    from service.apm_targets import APM_SERVERS
+    server = APM_SERVERS.get(os.getenv("ERP_SQL_APM_SERVER", "").strip().lower())
+    if not server or server["host"].rstrip("/").lower() != session.api_host.rstrip("/").lower():
+        raise ValueError("SQL server mapping does not match the connected APM environment")
+    database = str(session.database or "").strip()
+    if not database or any(ord(c) < 32 for c in database):
+        raise ValueError("The authenticated APM session has no valid database name")
+    header_db = next((str(v) for k, v in session.header.items() if k.lower() == "databasename"), database)
+    if header_db.casefold() != database.casefold():
+        raise ValueError("APM session and login header disagree about the target database")
+    settings = {"SERVER": os.getenv("ERP_SQL_HOST", ""), "UID": os.getenv("ERP_SQL_USER", ""),
+                "PWD": os.getenv("ERP_SQL_PASSWORD", "")}
+    if not all(settings.values()):
+        raise ValueError("Set ERP_SQL_HOST, ERP_SQL_USER and ERP_SQL_PASSWORD before enabling SQL reads")
+    settings.update(DRIVER=os.getenv("ERP_SQL_DRIVER", "ODBC Driver 18 for SQL Server"),
+                    DATABASE=database, Encrypt="yes", ApplicationIntent="ReadOnly",
+                    TrustServerCertificate="yes" if os.getenv("ERP_SQL_TRUST_CERTIFICATE", "false").lower() == "true" else "no")
+    return settings
+
+
+def _sql_identifier(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", value):
+        raise ValueError("PIE SQL mapping must contain simple, explicit table/column identifiers")
+    return "[" + value + "]"
+
+
+async def read_target_sql_record(session, table, columns, record_id, *, verify_only=False):
+    """Read ONE API-authorized ID via explicit PIE columns; never discover picklist eligibility.
+
+    All queries are SELECTs. Deploy with a SELECT-only login (ApplicationIntent
+    is a routing hint, not a substitute for SQL permissions). No arbitrary SQL.
+    """
+    settings = target_sql_settings(session)
+    if settings is None:
+        return None
+    parts = str(table if not verify_only else "dbo.unused").split(".")
+    if len(parts) == 1:
+        parts = ["dbo", parts[0]]
+    if len(parts) != 2:
+        raise ValueError("Cross-database SQL mappings are not allowed")
+    schema, name = parts
+    quoted_table = ".".join(_sql_identifier(p) for p in parts)
+    if not verify_only and (not columns or record_id in (None, "") or isinstance(record_id, bool)):
+        raise ValueError("SQL read requires an explicit column mapping and a confirmed ERP ID")
+    selected = ", ".join(_sql_identifier(col) + " AS " + _sql_identifier(field) for field, col in (columns or {}).items())
+
+    def read():
+        import pyodbc
+        # ODBC brace quoting protects credentials and database names containing delimiters.
+        connection_string = ";".join(k + "={" + str(v).replace("}", "}}") + "}" for k, v in settings.items())
+        try:
+            connection = pyodbc.connect(connection_string, timeout=10, autocommit=True)
+            try:
+                connection.timeout = 20
+                cursor = connection.cursor()
+                actual = cursor.execute("SELECT DB_NAME()").fetchone()[0]
+                if str(actual).casefold() != settings["DATABASE"].casefold():
+                    raise ValueError("SQL connection opened a different database; lookup stopped")
+                if verify_only:
+                    return {}
+                keys = cursor.execute(
+                    "SELECT c.name FROM sys.indexes i JOIN sys.index_columns ic "
+                    "ON ic.object_id=i.object_id AND ic.index_id=i.index_id "
+                    "JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id "
+                    "JOIN sys.tables t ON t.object_id=i.object_id JOIN sys.schemas s ON s.schema_id=t.schema_id "
+                    "WHERE i.is_primary_key=1 AND ic.key_ordinal>0 AND s.name=? AND t.name=?",
+                    schema, name).fetchall()
+                if len(keys) != 1:
+                    raise ValueError("SQL read needs a verified single-column primary key; use the ERP Get service")
+                found = cursor.execute(f"SELECT TOP (2) {selected} FROM {quoted_table} WHERE {_sql_identifier(keys[0][0])}=?",
+                                       record_id).fetchall()
+                if len(found) != 1:
+                    raise ValueError("The confirmed ERP ID was not found uniquely in the mapped target table")
+                # JSON-safe values, preserving the SQL values rather than generated guesses.
+                from fastapi.encoders import jsonable_encoder
+                return jsonable_encoder(dict(zip(columns, found[0])))
+            finally:
+                connection.close()
+        except pyodbc.Error:
+            # Driver errors may contain connection details; do not expose them in run logs.
+            raise ValueError("Target SQL read failed. Check the read-only login, driver, TLS and PIE mapping.") from None
+
+    return await asyncio.to_thread(read)
 
 _ID_CACHE: dict[tuple, tuple[float, int, bool | None]] = {}   # key -> (time, id, active)
 # Ids APM handed back when WE saved a parent in this server's life: (api host, target, stem, code or name) -> id. The most
