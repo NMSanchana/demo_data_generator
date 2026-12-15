@@ -135,7 +135,13 @@ async def build_plan(
         child_feat = feats.get(child)
         if not child_feat:
             continue
-        for parent_raw in child_feat.get("dependencies") or []:
+        inferred = []
+        try:
+            from service import parent_resolver
+            inferred = await parent_resolver.inferred_dependencies(child)
+        except Exception:  # noqa: BLE001 - inference only adds parents; PIE's own list is still used
+            pass
+        for parent_raw in list(child_feat.get("dependencies") or []) + [x for x in inferred if x not in (child_feat.get("dependencies") or [])]:
             parent = _up(parent_raw)
             if not parent or parent == child or (child, parent) in seen_links:
                 continue
@@ -304,15 +310,17 @@ def parent_values_for(
     notes: list[str] = []
     for f in fields:
         table = str(f.get("fk_table") or "").upper()
-        if not table:
-            continue
-        owner = owners.get(table)
+        owner = owners.get(table) if table else None
+        if not owner and f.get("parent_screen_id"):
+            owner = _up(f["parent_screen_id"])     # parent found from the field's picker (no PIE table mapping)
         if not owner or owner == own:
             continue
         src = sources.get(owner)
         if not src:
             continue
-        via = _pick_parent_field(src.get("fields") or [], f.get("fk_column") or "")
+        hinted = f.get("parent_field")
+        via = hinted if hinted and any(g.get("field_name") == hinted for g in (src.get("fields") or [])) \
+            else _pick_parent_field(src.get("fields") or [], f.get("fk_column") or "")
         if not via:
             continue
         src_rows = src.get("rows") or []

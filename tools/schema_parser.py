@@ -219,6 +219,12 @@ def _meta_extra(it: dict) -> dict:
         "db_table": it.get("table"),
         "primary_key": it.get("primaryKey"),
         "ui": it.get("ui"),
+        # where this field came from (pie | fe | pie+fe) and the parent found from its picker, when PIE has none
+        "field_source": it.get("source"),
+        "parent_screen_id": it.get("parentScreenId"),
+        "parent_field": it.get("parentField"),
+        "parent_source": it.get("parentSource"),
+        "external_controller": it.get("externalController"),
     }
 
 

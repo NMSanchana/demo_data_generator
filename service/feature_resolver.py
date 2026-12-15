@@ -23,7 +23,7 @@ When empty, main.py falls back to parsing the real source.
 
 import logging
 
-from service import kms_catalog, module_names
+from service import fe_source_service, kms_catalog, module_names, parent_resolver
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +67,16 @@ async def resolve_feature_screen(data_template: str) -> dict:
 
     module = module_names.clean_module_code(hit["module"])
     apm_module = module_names.apm_module_name(hit["module"])
+    if kms_fields:
+        # PIE stays first. The Angular form only fills blanks; the picker controllers name the parents. Both are best effort.
+        try:
+            kms_fields, _ = await fe_source_service.merge_for_screen(module, hit["screen_id"], hit["screen_name"], kms_fields)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("feature_resolver: Angular source merge skipped for %r (%s)", hit["screen_id"], e)
+        try:
+            kms_fields = await parent_resolver.annotate(hit["screen_id"], module, hit["screen_name"], kms_fields)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("feature_resolver: parent inference skipped for %r (%s)", hit["screen_id"], e)
     logger.info("feature_resolver: %r -> kms module=%r apm module=%r screen=%r (%d KMS fields)",
                 data_template, module, apm_module, hit["screen_name"], len(kms_fields or []))
     return {

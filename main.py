@@ -1099,10 +1099,7 @@ async def generate(request: GenerateRequest, raw_request: Request):
         connected_session = apm_auth.get_session(session_token)
         if connected_session is None:
             raise HTTPException(status_code=401, detail="Connect to the target APM database before generating and pushing")
-        from service.target_run_cache import RunScope
         try:
-            await profiles_service.bind_apm_target(
-                request.profile.id, RunScope.from_session(request.profile.id, "preflight", connected_session).durable_context())
             apm_lookup.target_sql_settings(connected_session)
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -1262,14 +1259,6 @@ async def save_row(request: SaveRowRequest, raw_request: Request):
         )
     login = session.header              # the Login header as a dict: row mapping reads the identity/audit fields from it
     login_header = session.header_text  # the same, as the text APM receives in the Login header
-
-    if request.profile_id:
-        from service.target_run_cache import RunScope
-        try:
-            await profiles_service.bind_apm_target(
-                request.profile_id, RunScope.from_session(request.profile_id, "manual", session).durable_context())
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     if request.profile_id and await run_store.is_connected_row(
         request.profile_id, request.row_id, request.screen_id, request.screen, request.row

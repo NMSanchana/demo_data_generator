@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 from models import ScreenResult
 from service import apm_auth, run_store
-from service.service_registry import RegistryError, norm, record_value, response_record
+from service.service_registry import RegistryError, norm, response_record
 
 logger = logging.getLogger(__name__)
 
@@ -77,7 +77,7 @@ async def clear(profile_id, run_id):
 async def reconcile(profile_id, token, discard=False):
     """Returns {status, ...}: nothing_pending | adopted | not_saved | discarded | blocked (the lock stays, reason says why)."""
     from service.job_store import Job
-    from service.target_generation import ConnectedRunner, match_record
+    from service.target_generation import ConnectedRunner
 
     found = await pending(profile_id)
     if not found:
@@ -107,18 +107,16 @@ async def reconcile(profile_id, token, discard=False):
     if not getattr(runner.registry, "pickers", None):
         await runner.registry.load_pickers()
     sid, row, fields = detail["screen_id"], detail["row"], detail["fields"]
-    picker = runner.registry.screen_picker(detail["save_path"])
     try:
-        records = await runner.lookup(picker, fresh=True, include_inactive=True)
-        record = match_record(records, row, fields, picker, sid, {})
-    except RegistryError as exc:
+        rid = await runner.locate_saved(sid, {"fields": fields},
+                                        {"id_field": detail.get("id_field"), "save_path": detail["save_path"]}, row)
+    except (RegistryError, ValueError) as exc:
         return {"status": "blocked", "run_id": found["run_id"], "message": f"{where}: {exc}"}
-    if record is None:
+    if rid is None:
         await clear(profile_id, found["run_id"])
         return {"status": "not_saved", "run_id": found["run_id"],
                 "message": f"{where}: the record is not in the ERP, so nothing was created. The lock is released."}
 
-    rid = record_value(record, picker["id"], source=picker["path"])
     try:
         op, id_field = await runner.registry.read_operation(detail["save_path"], session.api_host)
         query = {id_field: rid}

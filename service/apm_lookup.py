@@ -132,6 +132,64 @@ async def read_target_sql_record(session, table, columns, record_id, *, verify_o
 
     return await asyncio.to_thread(read)
 
+async def find_target_sql_record(session, table, match, columns=None):
+    """Find the ONE record just saved, in the target table PIE names, by its business key (e.g. {"DomainCode": "PRD"}).
+
+    Returns {"id": <the table's single-column primary key>, "values": {alias: value}} or None when no row matches.
+    More than one matching row raises. `columns` is {alias: column} of extra values to read for later request bodies.
+    SELECT only, explicit PIE identifiers only; returns None when SQL reads are switched off."""
+    settings = target_sql_settings(session)
+    if settings is None:
+        return None
+    parts = str(table or "").split(".")
+    if len(parts) == 1:
+        parts = ["dbo", parts[0]]
+    if len(parts) != 2:
+        raise ValueError("Cross-database SQL mappings are not allowed")
+    if not match:
+        raise ValueError("SQL lookup needs at least one business-key column")
+    schema, name = parts
+    quoted_table = ".".join(_sql_identifier(p) for p in parts)
+    columns = dict(columns or {})
+    where = " AND ".join(f"LTRIM(RTRIM({_sql_identifier(c)}))=?" for c in match)
+    args = [str(v).strip() for v in match.values()]
+
+    def read():
+        import pyodbc
+        connection_string = ";".join(k + "={" + str(v).replace("}", "}}") + "}" for k, v in settings.items())
+        try:
+            connection = pyodbc.connect(connection_string, timeout=10, autocommit=True)
+            try:
+                connection.timeout = 20
+                cursor = connection.cursor()
+                actual = cursor.execute("SELECT DB_NAME()").fetchone()[0]
+                if str(actual).casefold() != settings["DATABASE"].casefold():
+                    raise ValueError("SQL connection opened a different database; lookup stopped")
+                keys = cursor.execute(
+                    "SELECT c.name FROM sys.indexes i JOIN sys.index_columns ic "
+                    "ON ic.object_id=i.object_id AND ic.index_id=i.index_id "
+                    "JOIN sys.columns c ON c.object_id=ic.object_id AND c.column_id=ic.column_id "
+                    "JOIN sys.tables t ON t.object_id=i.object_id JOIN sys.schemas s ON s.schema_id=t.schema_id "
+                    "WHERE i.is_primary_key=1 AND ic.key_ordinal>0 AND s.name=? AND t.name=?", schema, name).fetchall()
+                if len(keys) != 1:
+                    raise ValueError("SQL lookup needs a table with a single-column primary key")
+                extra = "".join(", " + _sql_identifier(col) + " AS " + _sql_identifier(alias) for alias, col in columns.items())
+                found = cursor.execute(
+                    f"SELECT TOP (2) {_sql_identifier(keys[0][0])} AS [__id]{extra} FROM {quoted_table} WHERE {where}", *args).fetchall()
+                if not found:
+                    return None
+                if len(found) > 1:
+                    raise ValueError("More than one target row matches this business key")
+                from fastapi.encoders import jsonable_encoder
+                return {"id": jsonable_encoder(found[0][0]), "values": jsonable_encoder(dict(zip(columns, found[0][1:])))}
+            finally:
+                connection.close()
+        except pyodbc.Error:
+            raise ValueError("Target SQL lookup failed. Check the read-only login, driver, TLS and PIE mapping.") from None
+
+    return await asyncio.to_thread(read)
+
+
 _ID_CACHE: dict[tuple, tuple[float, int, bool | None]] = {}   # key -> (time, id, active)
 # Ids APM handed back when WE saved a parent in this server's life: (api host, target, stem, code or name) -> id. The most
 # reliable source: no lookup, no paging, and it is the exact record that was pushed (also when its code was renamed).
