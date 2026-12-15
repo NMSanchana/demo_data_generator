@@ -28,7 +28,7 @@ from models import (
 from workflow.graph import generator_graph
 from service.apm_client import execute_save
 from service.apm_session import login_warnings
-from service import apm_auth, apm_targets
+from service import apm_auth, apm_targets, profiles_service
 from service import feature_resolver, relationship_planner, option_plan, volume_planner
 from service import consistency_check, entity_assign, entity_registry, locale_rules
 from service.postgres_client import init_pool, close_pool
@@ -234,7 +234,7 @@ async def _resolve_feature_screens(features: list) -> list[dict]:
     return out
 
 
-async def _build_contexts(resolved: list[dict]) -> list[dict]:
+async def _build_contexts(resolved: list[dict], *, connected: bool = False) -> list[dict]:
     # Schema extraction (cached, deterministic) + APM schema resolution (cached) for every
     # successfully resolved feature/screen.
     screen_contexts: list[dict] = []
@@ -268,7 +268,11 @@ async def _build_contexts(resolved: list[dict]) -> list[dict]:
         # the KMS screen id's tail (e.g. "ACCOUNTS_MACCOUNT" -> "MACCOUNT") besides the display name.
         sid = r.get("screen_id") or ""
         aliases = [sid.split("_", 1)[1]] if "_" in sid else ([sid] if sid else [])
-        if APM_ENABLED:
+        if connected:
+            # The connected runner resolves exact CSV routes against the session's
+            # OpenAPI host. Do not consult the global/test-database resolver here.
+            apm_resolution = {"ok": False, "error": "Target contract check pending"}
+        elif APM_ENABLED:
             field_hints = [f["field_name"] for f in fields if f.get("field_name")]  # lets the resolver pick the right module by schema
             apm_resolution = await resolve_for_generation(r["apm_module"], r["screen_name"], aliases, field_hints)
         else:
@@ -1006,10 +1010,64 @@ async def _generate_job(job: job_store.Job, request: GenerateRequest) -> None:
     job.complete(storage)
 
 
-async def _run_job(job: job_store.Job, request: GenerateRequest) -> None:
+async def _generate_connected_job(job, request, session_token):
+    from service.target_generation import ConnectedRunner, RegistryError, RunStopped
+    from service.service_registry import dereference, norm
+
+    llm_usage.bind_tracker(job.tokens)
+
+    async def resolve(features):
+        return await _build_contexts(await _resolve_feature_screens(features), connected=True)
+
+    contexts = [] if request.replay_run_id else await resolve(request.features)
+    brief = await build_dimension_brief(
+        request.profile.name, [d.model_dump() for d in request.dimensions],
+        [c["screen_name"] for c in contexts if c.get("ok")]) if request.dimensions and not request.replay_run_id else None
+    rules = locale_rules.merge_rules(
+        locale_rules.profile_rules([d.model_dump() for d in request.dimensions], request.geography),
+        (brief or {}).get("rules"))
+
+    async def generate(ctx, fields, pools, operation, existing_erp, picker):
+        llm_usage.set_screen(ctx["screen_name"])
+        generated_names = {norm(f["field_name"]) for f in fields}
+        hints = {k: {**dereference(operation["spec"], v), "is_required": k in operation["schema"].get("required", [])}
+                 for k, v in operation["schema"].get("properties", {}).items() if norm(k) in generated_names}
+        # Existing ERP keys help the model avoid collisions. They are not random
+        # replacement names or IDs from the profile's synthetic entity universe.
+        existing_values = {}
+        for f in fields:
+            if f["field_name"] in pools:
+                continue
+            role = "Code" if norm(f["field_name"]).endswith("code") else "Name" if norm(f["field_name"]).endswith("name") else None
+            if role and role in picker["columns"]:
+                existing_values[f["field_name"]] = [r[role] for r in existing_erp if role in r]
+        state = {
+            "module": ctx["module"], "screen": ctx["screen_name"],
+            "domain": request.domain, "subdomain": request.subdomain, "geography": request.geography,
+            "dimension_brief": brief, "profile_rules": rules,
+            "row_count": ctx["feature"].row_count or request.row_count,
+            "volume_mode": request.volume_mode, "generated_fields": fields,
+            "apm_type_hints": hints, "parent_values": pools, "existing_values": existing_values,
+            "entity_assignment_map": {}, "entity_bindings": [], "entity_pool": {},
+        }
+        generated = await _cancellable(job, generator_graph.ainvoke(state))
+        if generated is _STOPPED:
+            raise RunStopped("Stopped during generation; saved ERP records were retained")
+        if generated.get("generation_error"):
+            raise RegistryError(plain_error(generated["generation_error"]))
+        return generated.get("generated_rows") or []
+
+    runner = ConnectedRunner(job, request, session_token, resolve, generate)
+    await runner.run(contexts)
+
+
+async def _run_job(job: job_store.Job, request: GenerateRequest, session_token: str | None = None) -> None:
     """Background wrapper: whatever happens, the job ends as completed or failed (the page is polling for that)."""
     try:
-        await _generate_job(job, request)
+        if request.execution_mode == "connected":
+            await _generate_connected_job(job, request, session_token)
+        else:
+            await _generate_job(job, request)
     except asyncio.CancelledError:
         # Stop pressed while the run was still preparing (before the first screen): nothing was generated yet.
         if not job.cancel_requested:
@@ -1030,8 +1088,24 @@ async def _run_job(job: job_store.Job, request: GenerateRequest) -> None:
 
 
 @app.post("/generate", response_model=GenerateStartResponse)
-async def generate(request: GenerateRequest):
+async def generate(request: GenerateRequest, raw_request: Request):
     """Starts a run in the background and returns at once. Follow it with GET /generate/{job_id}."""
+    if request.replay_run_id and (request.execution_mode != "connected" or request.target_policy != "fresh"):
+        raise HTTPException(status_code=400, detail="Stored replay requires connected mode and a fresh target")
+    session_token = raw_request.headers.get("X-Apm-Session", "").strip()
+    if request.execution_mode == "connected":
+        if not APM_ENABLED:
+            raise HTTPException(status_code=400, detail="APM is disabled; choose Preview or enable APM")
+        connected_session = apm_auth.get_session(session_token)
+        if connected_session is None:
+            raise HTTPException(status_code=401, detail="Connect to the target APM database before generating and pushing")
+        from service.target_run_cache import RunScope
+        try:
+            await profiles_service.bind_apm_target(
+                request.profile.id, RunScope.from_session(request.profile.id, "preflight", connected_session).durable_context())
+            apm_lookup.target_sql_settings(connected_session)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
     running = job_store.active_job(request.profile.id)
     if running is not None:
         raise HTTPException(
@@ -1039,7 +1113,7 @@ async def generate(request: GenerateRequest):
             detail=f"A run for this profile is already in progress ({running.profile_name}). Wait for it to finish or stop it first.",
         )
     job = job_store.create_job(request.profile.id, request.profile.name, request.profile.mode)
-    job.task = asyncio.create_task(_run_job(job, request))
+    job.task = asyncio.create_task(_run_job(job, request, session_token or None))
     return GenerateStartResponse(job_id=job.id)
 
 
@@ -1188,6 +1262,22 @@ async def save_row(request: SaveRowRequest, raw_request: Request):
         )
     login = session.header              # the Login header as a dict: row mapping reads the identity/audit fields from it
     login_header = session.header_text  # the same, as the text APM receives in the Login header
+
+    if request.profile_id:
+        from service.target_run_cache import RunScope
+        try:
+            await profiles_service.bind_apm_target(
+                request.profile_id, RunScope.from_session(request.profile_id, "manual", session).durable_context())
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    if request.profile_id and await run_store.is_connected_row(
+        request.profile_id, request.row_id, request.screen_id, request.screen, request.row
+    ):
+        raise HTTPException(status_code=409, detail=(
+            "This row belongs to a connected run. Manual re-push is disabled to prevent duplicate records "
+            "or reusing IDs in another ERP target. Reconcile its recorded outcome with the original target first."
+        ))
 
     row_fields = list(request.row.keys())  # the generated row's own field names help pick the right module
     original_row = copy.deepcopy(request.row)  # as received: used to find the stored row afterwards, whatever the mapping does
