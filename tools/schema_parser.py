@@ -212,6 +212,13 @@ def _meta_extra(it: dict) -> dict:
         "db_column": it.get("column"),
         "fk_table": it.get("fkTable"),
         "fk_column": it.get("fkColumn"),
+        # Keep the explicit picker identity and linked ID: the display name alone
+        # cannot identify a lookup service or the foreign-key field it fills.
+        "lookup_source": it.get("lookupSource"),
+        "link_field": it.get("linkField"),
+        "db_table": it.get("table"),
+        "primary_key": it.get("primaryKey"),
+        "ui": it.get("ui"),
     }
 
 

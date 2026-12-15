@@ -97,6 +97,12 @@ class DimensionPick(BaseModel):
 
 class GenerateRequest(BaseModel):
     profile: ProfileMeta
+    target_policy: Literal["fresh", "reuse_existing"] = Field(
+        "fresh", description="fresh creates masters before children without initial ERP list queries; reuse_existing checks ERP first")
+    replay_run_id: int | None = Field(
+        None, ge=1, description="Replay a completed dependency-first run from this profile without generating new values")
+    execution_mode: Literal["preview", "connected"] = Field(
+        "preview", description="connected checks the selected ERP and saves in dependency order; requires X-Apm-Session")
     dimensions: list[DimensionPick] = Field(
         default_factory=list,
         description="All of the profile's dimension picks. They are read once, before any row is generated (see "
@@ -110,12 +116,16 @@ class GenerateRequest(BaseModel):
     volume_mode: VolumeMode = Field("at_least", description="How row_count is read: at_least (a minimum, default), exact, or auto. Without a row_count it is always auto")
     auto_add_parents: bool = Field(
         True, description="When a selected screen has a foreign key to a screen that is not selected (and has no stored data), "
-                           "generate that parent screen first and use its values. False = leave it out; the child then gets invented values."
+                           "generate that parent screen first and use its values. In connected mode, missing required ERP parents block when disabled."
     )
 
 
 class ScreenResult(BaseModel):
     status:               str
+    row_manifest: list[dict] = Field(default_factory=list, description="Portable row keys and parent references, aligned with rows")
+    push_results: list[dict] = Field(default_factory=list, description="Per-row status and message; excludes raw ERP responses")
+    target_database: str | None = None
+    execution_mode: Literal["preview", "connected"] = "preview"
     message:               str | None = None
     feature_id:             str | None = None
     feature_name:           str | None = None

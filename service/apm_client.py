@@ -16,8 +16,10 @@ SPEC_CACHE_SECONDS = 300
 REQUEST_TIMEOUT = 20
 
 
-async def get_swagger_spec(path_prefix: str, module_name: str, force_refresh: bool = False) -> dict:
-    key = f"{path_prefix}/{module_name}"
+async def get_swagger_spec(path_prefix: str, module_name: str, force_refresh: bool = False, api_host: str | None = None) -> dict:
+    url = (f"{api_host.rstrip('/')}/{path_prefix}/swagger/{module_name}/swagger.json"
+           if api_host else swagger_url(path_prefix, module_name))
+    key = url
     now = time.time()
     if (
         not force_refresh
@@ -26,7 +28,6 @@ async def get_swagger_spec(path_prefix: str, module_name: str, force_refresh: bo
     ):
         return _SPEC_CACHE[key]
 
-    url = swagger_url(path_prefix, module_name)
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
         resp = await client.get(url)
         resp.raise_for_status()
@@ -47,6 +48,41 @@ def _extract_detail(parsed) -> str | None:
         return text
     if isinstance(parsed, str) and parsed.strip():
         return parsed.strip()[:600]
+    return None
+
+
+def business_error(parsed, *, nested=False) -> str | None:
+    """Read explicit ERP failure markers, including envelopes inside HTTP 200."""
+    if not isinstance(parsed, dict):
+        return None
+    for key in ("Status", "StatusCode", "statusCode"):
+        # A record inside Body can have a domain Status (active/inactive).
+        # Only interpret it there when the object is itself an envelope.
+        if nested and key == "Status" and not any(k in parsed for k in ("Body", "ResponseObject", "Message", "Errors")):
+            continue
+        status = parsed.get(key)
+        if status is None:
+            continue
+        success = status is True or (not isinstance(status, bool) and str(status).strip().casefold()
+                                    in {"ok", "success", "succeeded", "200", "201", "202", "204"})
+        if not success:
+            return _extract_detail(parsed) or f"APM {key}={status}"
+    if any(parsed.get(key) is False for key in ("ok", "Ok", "success", "Success")):
+        return _extract_detail(parsed) or "APM reported failure"
+    for key in ("Errors", "errors", "GeneralErrors", "ErrorBody", "ErrorInnerException"):
+        if parsed.get(key):
+            return _extract_detail(parsed) or "APM returned errors"
+    for key in ("Body", "ResponseObject"):
+        body = parsed.get(key)
+        if isinstance(body, str) and body.strip().startswith("{"):
+            try:
+                body = json.loads(body)
+            except ValueError:
+                continue
+        if isinstance(body, dict):
+            error = business_error(body, nested=True)
+            if error:
+                return error
     return None
 
 
@@ -84,13 +120,9 @@ async def execute_save(path_prefix: str, endpoint_path: str, login_header: str, 
         return {"ok": False, "status_code": resp.status_code, "response": parsed, "error": error, "detail": detail, "url": url}
 
     # APM can answer HTTP 200 with a failure code inside its envelope.
-    if isinstance(parsed, dict) and parsed.get("Status") not in (None, "Ok", 200):
-        status = parsed.get("Status")
-        if isinstance(status, int) and status not in (200, 201, 202, 204):
-            detail = _extract_detail(parsed)
-            logger.warning("apm save envelope Status=%s from %s: %s", status, url, str(parsed)[:1500])
-            error = f"APM Status={status}" + (f": {detail}" if detail else "")
-            return {"ok": False, "status_code": resp.status_code, "response": parsed, "error": error, "detail": detail, "url": url}
+    error = business_error(parsed)
+    if error:
+        return {"ok": False, "status_code": resp.status_code, "response": parsed, "error": error, "detail": error, "url": url}
 
     logger.info("apm save OK from %s", url)
     return {"ok": True, "status_code": resp.status_code, "response": parsed, "error": None, "detail": None, "url": url}
