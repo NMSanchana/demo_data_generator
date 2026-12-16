@@ -39,24 +39,6 @@ async def get_profile(profile_id: str) -> dict | None:
         return dict(row) if row else None
 
 
-async def bind_apm_target(profile_id: str, context: dict) -> dict:
-    """Checks that a target database is connected for this profile. It does NOT bind anything.
-
-    A target is only an APM server + database. Any profile may use any database, a profile may switch to another one
-    at any time, and two profiles may use the same one. What a database already holds (employees, models, earlier
-    records ...) is read from that database during the run. ERP IDs saved by an earlier run are only reused for the
-    same server, database and login (run_store.confirmed_screen_rows), so IDs of one database never leak into another.
-    Returns the target as {"api_host", "database"}."""
-    target = {"api_host": str(context.get("api_host") or "").strip().rstrip("/").lower(),
-              "database": str(context.get("database") or "").strip().casefold()}
-    if not all(target.values()):
-        raise ValueError("Connect to a named APM database before generating")
-    async with get_pool().acquire() as conn:
-        if await conn.fetchval("SELECT 1 FROM ddpa_profiles WHERE id=$1", profile_id) is None:
-            raise ValueError("Save the profile before connecting its ERP database")
-    return target
-
-
 def _snapshot(row: dict | None) -> dict | None:
     return None if row is None else {k: row.get(k) for k in PROFILE_FIELDS}
 

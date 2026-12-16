@@ -2,14 +2,15 @@
 
 What is kept: right before every ERP Save, `record_pending` stores the row, its parent IDs and the screen description under
 `dd_runs.params.pending_row` (next to the existing `pending_write` flag). `reconcile` then finds the record in the ERP through
-the screen's own picker (inactive records included), adopts its ID, reads it back, checkpoints it and clears the flag.
+the target database by SQL (the table PIE names, else the closest matching table), adopts its ID and values, stores them and
+clears the flag. A stored row of the profile is marked as pushed; a generated row is added to the profile data.
 """
 import json
 import logging
 from types import SimpleNamespace
 
 from models import ScreenResult
-from service import apm_auth, run_store
+from service import apm_auth, run_store, stored_push
 from service.service_registry import RegistryError, norm, response_record
 
 logger = logging.getLogger(__name__)
@@ -18,13 +19,13 @@ FIELD_KEYS = ("field_name", "link_field", "fk_table", "fk_column", "primary_key"
               "options", "lookup_source", "db_table", "db_column", "label", "kind", "type")
 
 
-async def record_pending(profile_id, run_id, screen_id, manifest, row, ctx, node, ids, display_names):
+async def record_pending(profile_id, run_id, screen_id, manifest, row, ctx, node, ids, display_names, row_id=None):
     """Store what is needed to find this row in the ERP later. Raises if it cannot be stored (the Save is then not sent)."""
     pool = await run_store._profile_pool(profile_id)
     if pool is None:
         raise RuntimeError("Profile database unavailable; ERP save was not attempted")
     detail = {
-        "screen_id": screen_id, "key": manifest["key"], "row": row, "manifest": manifest, "ids": ids,
+        "screen_id": screen_id, "key": manifest["key"], "row": row, "manifest": manifest, "ids": ids, "row_id": row_id,
         "display_names": sorted(display_names or []), "save_path": node["save_path"],
         "id_field": node.get("id_field"), "screen": ctx["screen_name"], "module": ctx.get("apm_module"),
         "kms_module": ctx.get("module"), "feature_id": ctx["feature"].id, "feature_name": ctx["feature"].name,
@@ -104,49 +105,33 @@ async def reconcile(profile_id, token, discard=False):
                               subdomain=found["subdomain"], geography=found["geography"], replay_run_id=None,
                               target_policy="fresh", auto_add_parents=False)
     runner = ConnectedRunner(Job(profile_id, "reconcile"), request, token, None, None)
-    if not getattr(runner.registry, "pickers", None):
-        await runner.registry.load_pickers()
     sid, row, fields = detail["screen_id"], detail["row"], detail["fields"]
     try:
-        rid = await runner.locate_saved(sid, {"fields": fields},
-                                        {"id_field": detail.get("id_field"), "save_path": detail["save_path"]}, row)
+        located = await runner.locate_saved(sid, {"fields": fields, "screen_name": detail["screen"]},
+                                            {"id_field": detail.get("id_field"), "save_path": detail["save_path"]}, row)
     except (RegistryError, ValueError) as exc:
         return {"status": "blocked", "run_id": found["run_id"], "message": f"{where}: {exc}"}
-    if rid is None:
+    if located is None:
         await clear(profile_id, found["run_id"])
         return {"status": "not_saved", "run_id": found["run_id"],
                 "message": f"{where}: the record is not in the ERP, so nothing was created. The lock is released."}
+    rid = located["id"]
 
-    try:
-        op, id_field = await runner.registry.read_operation(detail["save_path"], session.api_host)
-        query = {id_field: rid}
-        header = {norm(k): v for k, v in session.header.items()}
-        for p in op["parameters"]:
-            if p.get("in") == "query" and p["name"] != id_field:
-                if norm(p["name"]) in header:
-                    query[p["name"]] = header[norm(p["name"])]
-                elif p.get("required") and "default" not in p.get("schema", {}):
-                    raise RegistryError(f"Get service requires unmapped parameter {p['name']}")
-                elif "default" in p.get("schema", {}):
-                    query[p["name"]] = p["schema"]["default"]
-        stored = response_record(await runner.call(op, query=query), id_field, rid)
-    except RegistryError as exc:
-        return {"status": "blocked", "run_id": found["run_id"], "message": f"{where}: read-back failed: {exc}"}
-
-    actual = {}
-    for f in fields:
-        name = f["field_name"]
-        match = [v for k, v in stored.items() if norm(k) == norm(name)]
-        if len(match) == 1:
-            actual[name] = match[0]
-        elif not match and name in detail.get("display_names", []) and name in row:
-            actual[name] = row[name]        # parent display value; the Get DTO does not return it
-    for linked, expected in (detail.get("ids") or {}).items():
-        got = [v for k, v in stored.items() if norm(k) == norm(linked)]
-        if got and str(got[0]) != str(expected):
+    # What the target holds now, read by SQL; the parent display values (not stored in the table) come from the row.
+    actual = {**row, **(located.get("values") or {})}
+    if detail.get("id_field"):
+        actual[detail["id_field"]] = rid
+    context = found["params"].get("target_context") or {}
+    if detail.get("row_id") and context.get("database"):
+        # the row already lives in the profile data: mark it as pushed instead of adding a second copy
+        try:
+            await stored_push.mark_saved(profile_id, detail["row_id"], rid, detail["manifest"], context, actual)
+        except Exception as exc:  # noqa: BLE001
             return {"status": "blocked", "run_id": found["run_id"],
-                    "message": f"{where}: the ERP record points to {linked}={got[0]}, expected {expected}; review it."}
-    actual[id_field] = rid
+                    "message": f"{where}: found in the ERP (ID {rid}) but could not be stored: {exc}"}
+        await clear(profile_id, found["run_id"])
+        return {"status": "adopted", "run_id": found["run_id"], "erp_id": rid,
+                "message": f"{where}: the record already existed in the ERP (ID {rid}); the stored row is marked as pushed and the lock is released."}
 
     result = ScreenResult(status="ok", screen=detail["screen"], screen_id=sid, feature_id=detail["feature_id"],
                           feature_name=detail["feature_name"], module=detail["module"], kms_module=detail["kms_module"],
@@ -167,4 +152,4 @@ async def reconcile(profile_id, token, discard=False):
     await clear(profile_id, found["run_id"])
     await run_store.finish_connected_run(profile_id, found["run_id"], "partial", params.get("logs") or [])
     return {"status": "adopted", "run_id": found["run_id"], "erp_id": rid,
-            "message": f"{where}: the record already existed in the ERP (ID {rid}); it was read back, stored and the lock is released."}
+            "message": f"{where}: the record already existed in the ERP (ID {rid}); it was read from the target, stored and the lock is released."}

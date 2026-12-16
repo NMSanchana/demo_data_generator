@@ -44,24 +44,33 @@ CACHE_SECONDS = 600
 KNOWN_LOOKUPS: dict[str, dict] = {}
 
 
-def target_sql_settings(session):
-    """No database env setting: only the authenticated APM session selects it."""
-    if os.getenv("ERP_SQL_ENABLED", "false").lower() != "true":
-        return None
+class RecordNotFound(ValueError):
+    """The ID (or business key) is not in the target table: the record is not there (any more)."""
+
+
+def _server_key(api_host):
     from service.apm_targets import APM_SERVERS
-    server = APM_SERVERS.get(os.getenv("ERP_SQL_APM_SERVER", "").strip().lower())
-    if not server or server["host"].rstrip("/").lower() != session.api_host.rstrip("/").lower():
-        raise ValueError("SQL server mapping does not match the connected APM environment")
+    host = str(api_host or "").rstrip("/").lower()
+    return next((k for k, v in APM_SERVERS.items() if v["host"].rstrip("/").lower() == host), "")
+
+
+def target_sql_settings(session):
+    """SQL access to the connected target. Always on: no switch, no per-target setup.
+
+    The DATABASE comes only from the authenticated APM session (any profile can use any target). The SQL Server host and the
+    SELECT-only login are set once in .env (ERP_SQL_HOST / ERP_SQL_USER / ERP_SQL_PASSWORD); a host for one APM server can be
+    given as ERP_SQL_HOST_QCWS / _QCLS / _DEV, which wins over ERP_SQL_HOST."""
     database = str(session.database or "").strip()
     if not database or any(ord(c) < 32 for c in database):
         raise ValueError("The authenticated APM session has no valid database name")
     header_db = next((str(v) for k, v in session.header.items() if k.lower() == "databasename"), database)
     if header_db.casefold() != database.casefold():
         raise ValueError("APM session and login header disagree about the target database")
-    settings = {"SERVER": os.getenv("ERP_SQL_HOST", ""), "UID": os.getenv("ERP_SQL_USER", ""),
-                "PWD": os.getenv("ERP_SQL_PASSWORD", "")}
+    key = _server_key(session.api_host)
+    host = (os.getenv("ERP_SQL_HOST_" + key.upper(), "") if key else "") or os.getenv("ERP_SQL_HOST", "")
+    settings = {"SERVER": host, "UID": os.getenv("ERP_SQL_USER", ""), "PWD": os.getenv("ERP_SQL_PASSWORD", "")}
     if not all(settings.values()):
-        raise ValueError("Set ERP_SQL_HOST, ERP_SQL_USER and ERP_SQL_PASSWORD before enabling SQL reads")
+        raise ValueError("Set ERP_SQL_HOST, ERP_SQL_USER and ERP_SQL_PASSWORD in .env: the target database is read after every push")
     settings.update(DRIVER=os.getenv("ERP_SQL_DRIVER", "ODBC Driver 18 for SQL Server"),
                     DATABASE=database, Encrypt="yes", ApplicationIntent="ReadOnly",
                     TrustServerCertificate="yes" if os.getenv("ERP_SQL_TRUST_CERTIFICATE", "false").lower() == "true" else "no")
@@ -81,8 +90,6 @@ async def read_target_sql_record(session, table, columns, record_id, *, verify_o
     is a routing hint, not a substitute for SQL permissions). No arbitrary SQL.
     """
     settings = target_sql_settings(session)
-    if settings is None:
-        return None
     parts = str(table if not verify_only else "dbo.unused").split(".")
     if len(parts) == 1:
         parts = ["dbo", parts[0]]
@@ -116,11 +123,13 @@ async def read_target_sql_record(session, table, columns, record_id, *, verify_o
                     "WHERE i.is_primary_key=1 AND ic.key_ordinal>0 AND s.name=? AND t.name=?",
                     schema, name).fetchall()
                 if len(keys) != 1:
-                    raise ValueError("SQL read needs a verified single-column primary key; use the ERP Get service")
+                    raise ValueError("SQL read needs a verified single-column primary key")
                 found = cursor.execute(f"SELECT TOP (2) {selected} FROM {quoted_table} WHERE {_sql_identifier(keys[0][0])}=?",
                                        record_id).fetchall()
+                if not found:
+                    raise RecordNotFound("The ERP ID is not in the mapped target table")
                 if len(found) != 1:
-                    raise ValueError("The confirmed ERP ID was not found uniquely in the mapped target table")
+                    raise ValueError("The ERP ID was found more than once in the mapped target table")
                 # JSON-safe values, preserving the SQL values rather than generated guesses.
                 from fastapi.encoders import jsonable_encoder
                 return jsonable_encoder(dict(zip(columns, found[0])))
@@ -137,10 +146,8 @@ async def find_target_sql_record(session, table, match, columns=None):
 
     Returns {"id": <the table's single-column primary key>, "values": {alias: value}} or None when no row matches.
     More than one matching row raises. `columns` is {alias: column} of extra values to read for later request bodies.
-    SELECT only, explicit PIE identifiers only; returns None when SQL reads are switched off."""
+    SELECT only, explicit identifiers only."""
     settings = target_sql_settings(session)
-    if settings is None:
-        return None
     parts = str(table or "").split(".")
     if len(parts) == 1:
         parts = ["dbo", parts[0]]
@@ -188,6 +195,122 @@ async def find_target_sql_record(session, table, match, columns=None):
             raise ValueError("Target SQL lookup failed. Check the read-only login, driver, TLS and PIE mapping.") from None
 
     return await asyncio.to_thread(read)
+
+
+# ---- Finding the table when PIE names none -------------------------------------------------------------------------------
+# The target's tables and columns are read once per (SQL server, database) and kept for a while. A table is chosen by how well
+# its columns match the record's own code/name fields AND how close its name is to the screen's name; the choice is accepted
+# only when the record that was just pushed is really found in it, and never when two tables tie.
+CATALOG_SECONDS = 1800
+MIN_NAME_SIMILARITY = 0.55
+_CATALOG: dict[tuple, tuple[float, dict]] = {}
+_CHOSEN: dict[tuple, str] = {}
+_ROLE_WORDS = ("code", "name", "title")
+
+
+def _flat(value):
+    return re.sub(r"[^a-z0-9]", "", str(value or "").lower())
+
+
+async def table_catalog(session):
+    """{"dbo.TABLE": {flat column name: column name}} of the connected database (base tables, simple identifiers only)."""
+    settings = target_sql_settings(session)
+    key = (settings["SERVER"].lower(), settings["DATABASE"].lower())
+    cached = _CATALOG.get(key)
+    if cached and time.time() - cached[0] < CATALOG_SECONDS:
+        return cached[1]
+
+    def read():
+        import pyodbc
+        connection_string = ";".join(k + "={" + str(v).replace("}", "}}") + "}" for k, v in settings.items())
+        try:
+            connection = pyodbc.connect(connection_string, timeout=10, autocommit=True)
+            try:
+                connection.timeout = 60
+                cursor = connection.cursor()
+                actual = cursor.execute("SELECT DB_NAME()").fetchone()[0]
+                if str(actual).casefold() != settings["DATABASE"].casefold():
+                    raise ValueError("SQL connection opened a different database; lookup stopped")
+                rows = cursor.execute(
+                    "SELECT c.TABLE_SCHEMA, c.TABLE_NAME, c.COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS c "
+                    "JOIN INFORMATION_SCHEMA.TABLES t ON t.TABLE_SCHEMA=c.TABLE_SCHEMA AND t.TABLE_NAME=c.TABLE_NAME "
+                    "WHERE t.TABLE_TYPE='BASE TABLE'").fetchall()
+                return rows
+            finally:
+                connection.close()
+        except pyodbc.Error:
+            raise ValueError("Could not list the target database tables. Check the read-only login, driver and TLS.") from None
+
+    catalog: dict[str, dict] = {}
+    for schema, table, column in await asyncio.to_thread(read):
+        if all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", str(x)) for x in (schema, table, column)):
+            catalog.setdefault(f"{schema}.{table}", {})[_flat(column)] = column
+    _CATALOG[key] = (time.time(), catalog)
+    return catalog
+
+
+def rank_tables(catalog, screen_name, fields):
+    """Closest tables first: [(score, table, {field: column})]. `fields` = the record's own code/name/title fields.
+    A table must hold a column for EVERY one of them (the field's own name, else the bare Code/Name/Title) and its name must be
+    close to the screen's name (MSKILLDOMAIN ~ Skill Domain). Pure function, no SQL."""
+    import difflib
+    screen = _flat(screen_name)
+    ranked = []
+    for table, columns in catalog.items():
+        bare = _flat(table.split(".")[-1])
+        similarity = max(difflib.SequenceMatcher(None, screen, name).ratio() for name in {bare, bare[1:]} if name)
+        if screen and (screen in bare or bare in screen):
+            similarity = max(similarity, 0.9)
+        if similarity < MIN_NAME_SIMILARITY:
+            continue
+        found, score = {}, similarity * 10
+        for field in fields:
+            exact = columns.get(_flat(field))
+            role = next((r for r in _ROLE_WORDS if _flat(field).endswith(r)), None)
+            if exact:
+                found[field] = exact
+                score += 3
+            elif role and columns.get(role):
+                found[field] = columns[role]
+                score += 1
+        if len(found) == len(fields):
+            ranked.append((score, table, found))
+    return sorted(ranked, key=lambda r: (-r[0], r[1]))
+
+
+async def discover_and_find(session, screen_key, screen_name, role_values, extra_fields=()):
+    """Find the record that was just pushed when PIE names no table: {"id", "values", "table"} or None when no candidate
+    table holds it. Raises when two tables both hold it. `role_values` = {code/name/title field: pushed value}."""
+    settings = target_sql_settings(session)
+    scope = (settings["SERVER"].lower(), settings["DATABASE"].lower(), str(screen_key).upper())
+    catalog = await table_catalog(session)
+    ranked = rank_tables(catalog, screen_name, role_values)
+    chosen = _CHOSEN.get(scope)
+    if chosen:
+        ranked.sort(key=lambda r: r[1] != chosen)
+        candidates = ranked[:1] if ranked and ranked[0][1] == chosen else ranked[:3]
+    else:
+        candidates = [r for r in ranked if ranked and r[0] >= ranked[0][0] - 2][:3]
+    found, problems = [], []
+    for _, table, cols in candidates:
+        match = {cols[f]: v for f, v in role_values.items()}
+        extra = {f: catalog[table][_flat(f)] for f in extra_fields if _flat(f) in catalog[table]}
+        try:
+            record = await find_target_sql_record(session, table, match, extra)
+        except ValueError as exc:
+            problems.append(f"{table}: {exc}")
+            continue
+        if record:
+            found.append((table, record))
+    if len(found) > 1:
+        raise ValueError("The pushed record is in more than one target table (" + ", ".join(t for t, _ in found)
+                         + "); the table must be named in PIE")
+    if not found:
+        if problems and len(problems) == len(candidates):
+            raise ValueError("; ".join(problems[:2]))
+        return None
+    _CHOSEN[scope] = found[0][0]
+    return {"id": found[0][1]["id"], "values": found[0][1]["values"], "table": found[0][0]}
 
 
 _ID_CACHE: dict[tuple, tuple[float, int, bool | None]] = {}   # key -> (time, id, active)

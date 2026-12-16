@@ -16,7 +16,8 @@ from jsonschema import Draft7Validator, FormatChecker
 from models import ResolvedFeature, ScreenResult
 from service import apm_auth, kms_catalog, relationship_planner, run_store, active_flags, reconcile, stored_push
 from service.apm_client import business_error
-from service.apm_lookup import extract_saved_id, read_target_sql_record, target_sql_settings, find_target_sql_record
+from service.apm_lookup import (RecordNotFound, discover_and_find, extract_saved_id, find_target_sql_record,
+                                read_target_sql_record)
 from service.apm_session import clean_header, system_values
 from service.service_registry import ServiceRegistry, RegistryError, norm, dereference, record_value, response_records, response_record
 from service.target_run_cache import RunCache, RunScope
@@ -206,6 +207,25 @@ def sql_key(fields, row, picker=None, own_screen=None, owners=None):
     return (next(iter(tables)), match) if len(tables) == 1 and match else None
 
 
+def role_values(fields, row, picker=None, own_screen=None, owners=None):
+    """{field: value} of the record's own code/name/title fields (values cut to the field's max length): what identifies the
+    record that was just pushed when PIE names no table for it."""
+    own = _own_fields(fields, picker, own_screen, owners or {})
+    out = {}
+    for role in _ROLES:
+        candidates = [f for f in own if norm(f["field_name"]).endswith(norm(role))
+                      and row.get(f["field_name"]) not in (None, "")]
+        if len(candidates) != 1:
+            continue
+        value = str(row[candidates[0]["field_name"]]).strip()
+        try:
+            limit = int(candidates[0].get("max_length") or 0)
+        except (TypeError, ValueError):
+            limit = 0
+        out[candidates[0]["field_name"]] = value[:limit] if limit and len(value) > limit else value
+    return out
+
+
 class ConnectedRunner:
     def __init__(self, job, request, token, resolve, generate, registry=None):
         self.job, self.request, self.token = job, request, token
@@ -223,7 +243,6 @@ class ConnectedRunner:
         self.plan = {}
         self.portable_rows = {}
         self.erp_ids = {}
-        self.replay = None
         self.external_records = {}
         self.pending_write = False
 
@@ -339,7 +358,6 @@ class ConnectedRunner:
                 "subdomain": self.request.subdomain, "geography": self.request.geography,
                 "connected_job_id": self.job.id, "target_context": self.context,
                 "dependency_plan": self.plan or None,
-                "replay_run_id": getattr(self.request, "replay_run_id", None),
                 "checkpoint_run_id": self.storage["run_id"] if self.storage else None,
                 "erp_first": True}
         saved = await run_store.save_run(self.request.profile.id, meta, [result] if result else [])
@@ -359,114 +377,54 @@ class ConnectedRunner:
         self.job.storage = self.storage
         return await run_store.connected_rows(self.request.profile.id, saved["run_id"], result.screen_id) if result else []
 
-    async def read_saved(self, sid, rid):
-        """Read authoritative values by ID. Never fill gaps with generated guesses."""
-        ctx, node = self.contexts[sid], self.plan["screens"][sid]
-        op, id_field = await self.registry.read_operation(node["save_path"], self.session().api_host)
-        query = {id_field: rid}
-        for p in op["parameters"]:
-            if p.get("in") != "query" or p["name"] == id_field:
-                continue
-            values = {norm(k): v for k, v in self.session().header.items()}
-            if norm(p["name"]) in values:
-                query[p["name"]] = values[norm(p["name"])]
-            elif "default" in p.get("schema", {}):
-                query[p["name"]] = p["schema"]["default"]
-            elif p.get("required"):
-                raise RegistryError(f"Get service requires unmapped parameter {p['name']}")
-        record = response_record(await self.call(op, query=query), id_field, rid)
-        names = {f["field_name"] for f in ctx["fields"]} | set(self.operations[sid]["schema"].get("properties", {}))
-        names.add(id_field)
-        canonical = {}
-        for name in names:
-            matches = [v for k, v in record.items() if norm(k) == norm(name)]
-            if len(matches) > 1:
-                raise RegistryError(f"Read-back contains ambiguous field {name}")
-            if matches:
-                canonical[name] = matches[0]
-        # Some Get DTOs omit lookup display labels. Resolve them only from the
-        # actual returned FK, never from the generated row or a guessed name.
-        for linked, binding in node["bindings"].items():
-            rid_value = canonical.get(linked)
-            parents = self.portable_rows.get(binding["screen_id"], [])
-            matches = [p for p in parents if str(self.erp_ids.get((binding["screen_id"], p["key"]))) == str(rid_value)]
-            if len(matches) == 1:
-                for display, source in binding["display_fields"].items():
-                    if source in matches[0]["row"]:
-                        canonical.setdefault(display, matches[0]["row"][source])
-        for linked, binding in node["external"].items():
-            picker, records = self.external_records[(sid, linked)]
-            matches = [r for r in records if str(record_value(r, picker["id"], source=picker["path"])) == str(canonical.get(linked))]
-            if len(matches) == 1:
-                for display, column in binding["display_fields"].items():
-                    canonical.setdefault(display, record_value(matches[0], column, source=picker["path"]))
-        # Optional SQL reads only enrich explicitly mapped own-table columns.
-        # The Get call above proves the user is permitted to read this record.
+    def own_columns(self, sid, ctx):
+        """(table, {field: column}) of the screen's own table as PIE names it, or (None, {}) when PIE names none or several."""
         tables = {str(f.get("db_table")) for f in ctx["fields"] if f.get("db_table")
                   and self.owners.get(str(f["db_table"]).upper()) == sid}
-        if target_sql_settings(self.session()) and len(tables) == 1:
-            table = next(iter(tables))
-            columns = {f["field_name"]: f["db_column"] for f in ctx["fields"]
+        if len(tables) != 1:
+            return None, {}
+        table = next(iter(tables))
+        return table, {f["field_name"]: f["db_column"] for f in ctx["fields"]
                        if f.get("db_table") == table and f.get("db_column")}
-            if columns:
-                sql_row = await read_target_sql_record(self.session(), table, columns, rid)
-                # Do not silently merge different snapshots from ERP/API and SQL.
-                for name, value in sql_row.items():
-                    if name in canonical and canonical[name] != value:
-                        raise RegistryError(f"{name}: API and SQL values disagree; review the mapping or concurrent ERP changes")
-                canonical.update(sql_row)
-        if not canonical:
-            raise RegistryError("ERP read-back has no mapped business fields")
-        return canonical
 
     async def locate_saved(self, sid, ctx, node, row):
-        """The ID of the record just saved when the Save answer has none: first in the target TABLE PIE names (searched by the
-        record's own code/name), then, where PIE has no table, through the screen's own picker."""
-        key = sql_key(ctx["fields"], row, {"id": node.get("id_field")}, sid, self.owners)
-        if key and target_sql_settings(self.session()):
+        """The record just saved, read from the TARGET DATABASE by SQL (the Save answer is not trusted: Skill Domain returns no ID).
+        Searched in the table PIE names, else in the closest matching table, by the record's own code/name.
+        -> {"id", "values": {field: value}, "table"} or None when the target holds no such record."""
+        session = self.session()
+        picker = {"id": node.get("id_field")}
+        key = sql_key(ctx["fields"], row, picker, sid, self.owners)
+        if key:
+            table, match = key
+            columns = {f["field_name"]: f["db_column"] for f in ctx["fields"]
+                       if f.get("db_table") == table and f.get("db_column")}
             try:
-                found = await find_target_sql_record(self.session(), key[0], key[1])
+                found = await find_target_sql_record(session, table, match, columns)
             except ValueError as exc:
                 raise RegistryError(str(exc)) from exc
-            if found:
-                return found["id"]
-        if not getattr(self.registry, "pickers", None):
-            await self.registry.load_pickers()
-        picker = self.registry.screen_picker(node["save_path"])
-        record = match_record(await self.lookup(picker, fresh=True, include_inactive=True), row, ctx["fields"], picker, sid, self.owners)
-        return record_value(record, picker["id"], source=picker["path"]) if record is not None else None
+            return {**found, "table": table} if found else None
+        values = role_values(ctx["fields"], row, picker, sid, self.owners)
+        if not values:
+            raise RegistryError("Cannot identify the record's own code/name, so it cannot be found in the target database")
+        try:
+            return await discover_and_find(session, sid, ctx.get("screen_name") or sid, values,
+                                           [f["field_name"] for f in ctx["fields"] if f["field_name"] not in values])
+        except ValueError as exc:
+            raise RegistryError(str(exc)) from exc
 
-    async def reuse_confirmed(self, sid, result, key):
-        if self.replay:
-            return False
-        rows = await run_store.confirmed_screen_rows(self.request.profile.id, sid, self.context)
-        if not rows:
-            return False
-        parents = []
-        for row in rows:
-            manifest = row["replay_manifest"]
-            for linked, binding in self.plan["screens"][sid]["bindings"].items():
-                reference = manifest.get("links", {}).get(linked, {})
-                available = self.portable_rows.get(binding["screen_id"], [])
-                if reference.get("screen_id") != binding["screen_id"] or not any(
-                        p["key"] == reference.get("key") for p in available):
-                    raise RegistryError(f"{result.screen}: stored parent references no longer match the selected dependency versions; reconcile before reuse")
-            actual = await self.read_saved(sid, row["erp_id"])
-            if actual != row["data"]:
-                raise RegistryError(f"{result.screen}: stored ERP record changed; reconcile this profile before reusing it")
-            parents.append({"key": manifest["key"], "row": actual})
-            self.erp_ids[(sid, manifest["key"])] = row["erp_id"]
-        result.rows = [p["row"] for p in parents]
-        result.row_manifest = [r["replay_manifest"] for r in rows]
-        result.push_results = [{"row_id": r["id"], "erp_id": r["erp_id"], "status": "saved"} for r in rows]
-        result.row_count, result.reused = len(rows), True
-        result.reused_from_version = rows[0]["version_no"]
-        await self.checkpoint(result)
-        self.portable_rows[sid] = parents
-        self.done.add(sid)
-        self.job.log.info("Reusing confirmed profile records after ERP read-back.", result.screen)
-        self.job.add_result(key, result.model_dump(), status="reused", row_count=len(rows))
-        return True
+    async def confirm_pushed(self, sid, ctx, pushed):
+        """A row the profile says is already in this target: read it from the target database by its ID (SQL). Returns the values
+        held there ({} when PIE names no table: the ID kept with the row is trusted), or None when the record is gone from the
+        target, so the row has to be pushed again."""
+        table, columns = self.own_columns(sid, ctx)
+        if not table or not columns:
+            return {}
+        try:
+            return await read_target_sql_record(self.session(), table, columns, pushed["erp_id"])
+        except RecordNotFound:
+            return None
+        except ValueError as exc:
+            raise RegistryError(str(exc)) from exc
 
     async def parent_context(self, sid):
         if sid not in self.contexts:
@@ -483,6 +441,10 @@ class ConnectedRunner:
     def parent_display(field, parent):
         """Resolve a display column from PIE's database mapping, never from a guessed ID."""
         column = norm(field.get("fk_column"))
+        hinted = [f["field_name"] for f in parent["fields"]
+                  if field.get("parent_field") and f["field_name"] == field["parent_field"] and not f.get("primary_key")]
+        if not column and len(hinted) == 1:
+            return hinted[0]
         matches = [f["field_name"] for f in parent["fields"]
                    if column and column in {norm(f.get("db_column")), norm(f["field_name"])} and not f.get("primary_key")]
         if not column:
@@ -548,6 +510,9 @@ class ConnectedRunner:
                 if not table and (field.get("options") or field.get("allowed_values")):
                     continue
                 parent_id = self.owners.get(table)
+                if not parent_id and field.get("parent_screen_id"):
+                    # the screen's own Angular source names the parent (same parent the dependency planner used for Generate)
+                    parent_id = str(field["parent_screen_id"]).upper()
                 linked = field.get("link_field") or (name if norm(name).endswith("id") else None)
                 picker = None
                 if not parent_id and field.get("lookup_source") and linked and linked in props:
@@ -603,7 +568,7 @@ class ConnectedRunner:
                     omitted.update({name, linked})
                     self.job.log.warning(f"{name}: optional circular relationship omitted for initial creation.", ctx["screen_name"])
                     continue
-                if parent_id not in self.selected and not self.request.auto_add_parents and not self.replay:
+                if parent_id not in self.selected and not self.request.auto_add_parents:
                     raise RegistryError(f"{name}: select parent {parent_id} or enable automatic dependencies")
                 parent = await self.parent_context(parent_id)
                 display = None if name == linked else self.parent_display(field, parent)
@@ -631,19 +596,6 @@ class ConnectedRunner:
             await visit(ctx)
         self.plan = {"version": 1, "roots": [str(c["screen_id"]).upper() for c in contexts], "order": order, "screens": nodes}
 
-    def validate_replay_values(self):
-        """Validate all stored values before writes; real linked IDs are validated after saves."""
-        for sid in self.plan["order"]:
-            node, op = self.plan["screens"][sid], self.operations[sid]
-            schema = {**op["schema"], "required": [n for n in op["schema"].get("required", [])
-                                                      if n not in node["bindings"] and n not in node["external"]]}
-            own_id = norm(node.get("id_field") or node["save_path"].split("/")[-2] + "Id")
-            fields = self.contexts[sid]["fields"] + [{"field_name": n, "primary_key": True}
-                                                    for n in schema.get("properties", {}) if norm(n) == own_id]
-            for row in self.replay["screens"][sid]["rows"]:
-                build_body({**op, "schema": schema}, row, fields, self.session().header, {},
-                           set(node["omitted"]) | set(node["bindings"]) | set(node["external"]))
-
     async def save_fresh_screen(self, sid):
         ctx, node = self.contexts[sid], self.plan["screens"][sid]
         op = self.operations[sid]
@@ -655,8 +607,6 @@ class ConnectedRunner:
                               auto_added=sid not in self.selected, execution_mode="connected", apm_ready=True,
                               target_database=self.context["database"])
         try:
-            if await self.reuse_confirmed(sid, result, key):
-                return
             omitted, bindings, external = set(node["omitted"]), node["bindings"], node["external"]
             dependency_names = set(bindings) | set(external)
             pools = {}
@@ -678,21 +628,11 @@ class ConnectedRunner:
             async def prepare(rows, manifests, from_stored):
                 bodies, ids_for_row = [], []
                 for index, (row, manifest) in enumerate(zip(rows, manifests)):
-                    if self.replay and set(manifest["links"]) != set(bindings):
-                        raise RegistryError("Stored relationships differ from the current screen contract")
-                    if self.replay and set(manifest.get("external", {})) != set(external):
-                        raise RegistryError("Stored ERP lookup references differ from the current screen contract")
                     ids = {}
                     for linked, binding in bindings.items():
                         parent_sid = binding["screen_id"]
                         parents = self.portable_rows[parent_sid]
-                        if self.replay:
-                            ref = manifest["links"][linked]
-                            matches = [p for p in parents if p["key"] == ref["key"] and ref["screen_id"] == parent_sid]
-                            if len(matches) != 1:
-                                raise RegistryError(f"{linked}: stored parent reference is missing or ambiguous")
-                            parent = matches[0]
-                        elif from_stored:
+                        if from_stored:
                             wanted = {display: str(row.get(display, "")).strip().casefold() for display in binding["display_fields"]}
                             matches = [p for p in parents if wanted and all(
                                 str(p["row"].get(src, "")).strip().casefold() == wanted[display]
@@ -711,43 +651,37 @@ class ConnectedRunner:
                             row[display] = parent["row"][source]
                     for linked, binding in external.items():
                         picker, records = self.external_records[(sid, linked)]
-                        if self.replay:
-                            ref = manifest["external"][linked]
-                            if ref.get("field") != binding["key_field"]:
-                                raise RegistryError(f"{linked}: stored lookup key no longer matches the picker")
-                            matches = [r for r in records if str(record_value(r, ref["field"], source=picker["path"])).strip().casefold()
-                                       == str(ref.get("value", "")).strip().casefold()]
-                        else:
-                            matches = [r for r in records if all(
-                                str(record_value(r, column, source=picker["path"])).strip().casefold()
-                                == str(row.get(display, "")).strip().casefold()
-                                for display, column in binding["display_fields"].items())]
+                        matches = [r for r in records if all(
+                            str(record_value(r, column, source=picker["path"])).strip().casefold()
+                            == str(row.get(display, "")).strip().casefold()
+                            for display, column in binding["display_fields"].items())]
                         if len(matches) != 1:
                             raise RegistryError(f"{linked}: select one ERP-managed record; lookup value is missing or ambiguous")
                         record = matches[0]
                         for display, column in binding["display_fields"].items():
                             value = record_value(record, column, source=picker["path"])
                             field = next((f for f in ctx["fields"] if f["field_name"] == display), {})
-                            if target_sql_settings(self.session()) and field.get("fk_table") and field.get("fk_column"):
-                                sql_key = ("sql", field["fk_table"], field["fk_column"], display,
-                                           str(record_value(record, picker["id"], source=picker["path"])))
-                                confirmed = self.cache.get(sql_key)
+                            if field.get("fk_table") and field.get("fk_column"):
+                                lookup_key = ("sql", field["fk_table"], field["fk_column"], display,
+                                              str(record_value(record, picker["id"], source=picker["path"])))
+                                confirmed = self.cache.get(lookup_key)
                                 if confirmed is None:
-                                    confirmed = await read_target_sql_record(
-                                        self.session(), field["fk_table"], {display: field["fk_column"]},
-                                        record_value(record, picker["id"], source=picker["path"]))
-                                    self.cache.put(sql_key, confirmed)
-                                if confirmed[display] != value:
-                                    raise RegistryError(f"{display}: SQL value disagrees with the ERP picker; refresh/review its mapping")
-                                value = confirmed[display]
-                            if self.replay and str(row.get(display, "")).strip().casefold() != str(value).strip().casefold():
-                                raise RegistryError(f"{display}: stored value changed in the ERP-managed lookup")
+                                    try:
+                                        confirmed = await read_target_sql_record(
+                                            self.session(), field["fk_table"], {display: field["fk_column"]},
+                                            record_value(record, picker["id"], source=picker["path"]))
+                                        self.cache.put(lookup_key, confirmed)
+                                    except ValueError:
+                                        confirmed = None    # the picker value stands when the table cannot be read
+                                if confirmed is not None:
+                                    if confirmed[display] != value:
+                                        raise RegistryError(f"{display}: SQL value disagrees with the ERP picker; refresh/review its mapping")
+                                    value = confirmed[display]
                             row[display] = value
                         ids[linked] = record_value(record, picker["id"], source=picker["path"])
-                        if not self.replay:
-                            manifest.setdefault("external", {})[linked] = {
-                                "field": binding["key_field"],
-                                "value": record_value(record, binding["key_field"], source=picker["path"])}
+                        manifest.setdefault("external", {})[linked] = {
+                            "field": binding["key_field"],
+                            "value": record_value(record, binding["key_field"], source=picker["path"])}
                     # Durable data uses local links. Target IDs exist only in this push's body/map.
                     for name in omitted | set(bindings) | set(external):
                         row.pop(name, None)
@@ -758,75 +692,108 @@ class ConnectedRunner:
                     ids_for_row.append(dict(ids))
                 return bodies, ids_for_row
 
-            rows = manifests = bodies = ids_for_row = None
-            if self.replay:
-                source = self.replay["screens"][sid]
-                rows = copy.deepcopy(source["rows"])
-                manifests = copy.deepcopy(source["row_manifest"])
-                self.job.log.info("Replaying stored values with new target IDs.", ctx["screen_name"])
-                bodies, ids_for_row = await prepare(rows, manifests, False)
-            else:
-                # The profile database comes first: stored rows not yet in this target are pushed as they are.
-                stored = await stored_push.pending_rows(self.request.profile.id, sid, self.context)
-                if stored["rows"]:
-                    try:
-                        rows = [copy.deepcopy(r) for r in stored["rows"]]
-                        manifests = [{"key": str(uuid4()), "links": {}} for _ in rows]
-                        bodies, ids_for_row = await prepare(rows, manifests, True)
-                        self.job.log.info(f"Pushing {len(rows)} stored row(s) from the profile database.", ctx["screen_name"])
-                    except (RegistryError, ValueError, KeyError) as exc:
-                        self.job.log.warning(f"Stored rows were rejected ({exc}); generating new rows.", ctx["screen_name"])
-                        rows = None
-                if rows is None:
-                    fields = [f for f in ctx["fields"] if f["field_name"] not in omitted | dependency_names
-                              or any(f["field_name"] in b["display_fields"] for b in external.values())]
-                    rows = await self.generate(ctx, fields, pools, op, [], {"columns": []})
-                    manifests = [{"key": str(uuid4()), "links": {}} for _ in rows]
-                    if not rows:
-                        raise RegistryError("No rows available for this screen")
-                    bodies, ids_for_row = await prepare(rows, manifests, False)
-            if not rows:
-                raise RegistryError("No rows available for this screen")
+            profile_id = self.request.profile.id
             saved_rows = []
-            for index, (row, body, manifest) in enumerate(zip(rows, bodies, manifests)):
+
+            # 1. Rows the profile already pushed to THIS target are read from the target database (SQL) so children can link to them.
+            #    A row that is no longer in the target is pushed again. Nothing is searched in the target to decide anything else.
+            stored = await stored_push.screen_rows(profile_id, sid, self.context)
+            pending = list(stored["pending"])
+            for done_row in stored["pushed"]:
+                held = await self.confirm_pushed(sid, ctx, done_row)
+                if held is None:
+                    self.job.log.warning("A row marked as pushed is no longer in the target database; it is pushed again.", ctx["screen_name"])
+                    pending.append({"id": done_row["id"], "data": done_row["data"]})
+                    continue
+                row_key = done_row["key"] or str(uuid4())
+                actual = {**done_row["data"], **held}
+                self.erp_ids[(sid, row_key)] = done_row["erp_id"]
+                saved_rows.append({"key": row_key, "row": actual})
+                result.push_results.append({"index": len(result.rows), "row_id": done_row["id"],
+                                            "erp_id": done_row["erp_id"], "status": "saved"})
+                result.rows.append(actual)
+                result.row_manifest.append({"key": row_key, "links": {}})
+            if saved_rows:
+                result.row_count = len(result.rows)
+                self.job.log.info(f"{len(saved_rows)} row(s) already pushed to this target (confirmed in the target database).", ctx["screen_name"])
+
+            async def make_rows(count):
+                """New rows for what is not stored (count=None: the screen's whole volume) or for stored rows that were rejected."""
+                fields = [f for f in ctx["fields"] if f["field_name"] not in omitted | dependency_names
+                          or any(f["field_name"] in b["display_fields"] for b in external.values())]
+                made = await self.generate(ctx, fields, pools, op, [], {"columns": []})
+                if count is not None:
+                    made = made[:count]
+                if not made or (count is not None and len(made) < count):
+                    raise RegistryError("No rows available for this screen" if count is None else "Could not regenerate the rejected row(s)")
+                new_manifests = [{"key": str(uuid4()), "links": {}} for _ in made]
+                new_bodies, new_ids = await prepare(made, new_manifests, False)
+                return made, new_manifests, new_bodies, new_ids
+
+            # 2. Pending rows are pushed as stored. A stored row whose request cannot be built is regenerated (that row only).
+            items, rejected = [], []        # items: (row, manifest, body, parent ids, stored row id or None, regenerated?)
+            for stored_row in pending:
+                row, manifest = copy.deepcopy(stored_row["data"]), {"key": str(uuid4()), "links": {}}
+                try:
+                    bodies, ids_list = await prepare([row], [manifest], True)
+                except (RegistryError, ValueError, KeyError) as exc:
+                    self.job.log.warning(f"A stored row was rejected ({exc}); it is regenerated.", ctx["screen_name"])
+                    rejected.append(stored_row)
+                    continue
+                items.append((row, manifest, bodies[0], ids_list[0], stored_row["id"], False))
+            if rejected:
+                made, new_manifests, new_bodies, new_ids = await make_rows(len(rejected))
+                for stored_row, row, manifest, body, ids in zip(rejected, made, new_manifests, new_bodies, new_ids):
+                    items.append((row, manifest, body, ids, stored_row["id"], True))
+            elif not stored["total"]:
+                # nothing stored for this screen: generate it, then push it
+                made, new_manifests, new_bodies, new_ids = await make_rows(None)
+                items.extend((row, manifest, body, ids, None, False)
+                             for row, manifest, body, ids in zip(made, new_manifests, new_bodies, new_ids))
+            if not items and not saved_rows:
+                raise RegistryError("No rows available for this screen")
+            if items:
+                self.job.log.info(f"Pushing {len(items)} row(s).", ctx["screen_name"])
+
+            for row, manifest, body, ids, row_id, regenerated in items:
                 self.session()
-                await run_store.write_intent(self.request.profile.id, self.storage["run_id"], sid, manifest["key"])
-                # Keep what reconcile needs if the answer is lost or the ID cannot be matched afterwards.
+                await run_store.write_intent(profile_id, self.storage["run_id"], sid, manifest["key"])
+                # Keep what reconcile needs if the answer is lost or the record cannot be found afterwards.
                 await reconcile.record_pending(
-                    self.request.profile.id, self.storage["run_id"], sid, manifest, row, ctx, node,
-                    ids_for_row[index], dependency_display_names)
+                    profile_id, self.storage["run_id"], sid, manifest, row, ctx, node, ids, dependency_display_names, row_id)
                 self.pending_write = True
                 try:
                     response = await self.call(op, body=body, save=True)
                 except Exception as exc:
                     raise RunStopped("ERP save was not confirmed; reconcile this run before retrying. " + str(exc)) from exc
                 self.cache.put(("save", sid, manifest["key"]), response)
+                # The Save answer is not trusted: the record is read from the target database by its code/name.
+                try:
+                    located = await self.locate_saved(sid, ctx, node, row)
+                except RegistryError as exc:
+                    raise RegistryError(f"{exc}. The row was already saved in the ERP; call POST /apm/reconcile for this profile to adopt it.") from exc
                 id_stem = norm(node.get("id_field") or node["save_path"].split("/")[-2] + "Id")[:-2]
-                rid = extract_saved_id(response, id_stem)
+                rid = located["id"] if located else extract_saved_id(response, id_stem)
                 if rid is None:
-                    try:
-                        rid = await self.locate_saved(sid, ctx, node, row)
-                    except RegistryError as exc:
-                        raise RegistryError(f"{exc}. The row was already saved in the ERP; call POST /apm/reconcile for this profile to adopt it.") from exc
-                    if rid is None:
-                        raise RegistryError("ERP saved the row but its ID is unavailable; call POST /apm/reconcile for this profile before retrying")
+                    raise RegistryError("ERP saved the row but it was not found in the target database; call POST /apm/reconcile for this profile before retrying")
                 if rid in (None, "") or isinstance(rid, bool):
                     raise RegistryError("ERP saved the row but returned an invalid ID")
+                actual = {**row, **((located or {}).get("values") or {})}
                 try:
-                    if self.pending_write:
-                        await run_store.write_intent(self.request.profile.id, self.storage["run_id"], sid, manifest["key"], rid)
-                    actual = await self.read_saved(sid, rid)
-                    for linked in set(bindings) | set(external):
-                        if str(actual.get(linked)) != str(body.get(linked)):
-                            raise RegistryError(f"{linked}: ERP read-back does not confirm the planned parent ID")
-                    receipt = {"index": index, "status": "saved", "erp_id": rid}
-                    one = result.model_copy(deep=True)
-                    one.rows, one.row_count, one.row_manifest, one.push_results = [actual], 1, [manifest], [receipt]
-                    stored = await self.checkpoint(one)
+                    await run_store.write_intent(profile_id, self.storage["run_id"], sid, manifest["key"], rid)
+                    receipt = {"index": len(result.rows), "status": "saved", "erp_id": rid}
+                    if row_id is None:
+                        one = result.model_copy(deep=True)
+                        one.rows, one.row_count, one.row_manifest, one.push_results = [actual], 1, [manifest], [receipt]
+                        receipt["row_id"] = (await self.checkpoint(one))[-1]["id"]
+                    else:
+                        # the stored row itself is marked as pushed (and holds the regenerated values, if it was regenerated)
+                        await stored_push.mark_saved(profile_id, row_id, rid, manifest, self.context, actual if regenerated else None)
+                        await reconcile.clear(profile_id, self.storage["run_id"])
+                        receipt["row_id"] = row_id
                 except Exception as exc:
                     raise RunStopped("ERP accepted the row, but local confirmation failed. Reconcile before retrying. " + str(exc)) from exc
                 self.pending_write = False
-                receipt["row_id"] = stored[-1]["id"]
                 result.rows.append(actual)
                 result.row_manifest.append(manifest)
                 result.push_results.append(receipt)
@@ -849,163 +816,6 @@ class ConnectedRunner:
                 raise RunStopped("An ERP write needs reconciliation before continuing: " + str(exc)) from exc
             raise
 
-    async def ensure(self, ctx, via=None):
-        sid = str(ctx.get("screen_id") or "").upper()
-        if not sid:
-            raise RegistryError("Connected generation requires a PIE screen ID")
-        if sid in self.failed:
-            raise RegistryError(f"Dependency {ctx['screen_name']} failed: {self.failed[sid]}")
-        if sid in self.done:
-            return
-        if sid in self.stack:
-            raise RegistryError("Circular dependency: " + " -> ".join(self.stack + [sid]) +
-                                ". No eligible ERP parent exists; the ERP creation sequence must be defined.")
-        if sid not in self.keys:
-            self.keys[sid] = self.job.add_screen(screen=ctx["screen_name"], screen_id=sid,
-                                               auto_added=sid not in self.selected)
-        key = self.keys[sid]
-        self.stack.append(sid)
-        result = ScreenResult(status="ok", screen=ctx["screen_name"], screen_id=sid,
-                              feature_id=ctx["feature"].id, feature_name=ctx["feature"].name,
-                              module=ctx["apm_module"], kms_module=ctx["module"], fields=ctx["fields"],
-                              fields_source=ctx["fields_source"], resolved_via=ctx["resolved_via"],
-                              auto_added=sid not in self.selected, execution_mode="connected",
-                              target_database=self.context["database"])
-        checkpointed = False
-        try:
-            save_path = self.registry.save_path(ctx["screen_name"], ctx["module"], via["path"] if via else None)
-            picker = self.registry.screen_picker(save_path)
-            existing = await self.lookup(picker)
-            operation = await self.registry.operation(save_path, self.session().api_host, save=True)
-            result.apm_ready = True
-            pools, links, omitted = {}, {}, set()
-            for field in ctx["fields"]:
-                name = field["field_name"]
-                table = str(field.get("fk_table") or "").upper()
-                owner = self.owners.get(table)
-                if field.get("primary_key"):
-                    omitted.add(name)
-                    continue
-                if not field.get("lookup_source") and not table:
-                    continue
-                # Own code/name pickers select existing rows in the ERP form, not parents.
-                if owner == sid and norm(field.get("link_field")) in {norm(f["field_name"]) for f in ctx["fields"] if f.get("primary_key")}:
-                    continue
-                if owner == sid and norm(name) in {norm(ctx["screen_name"]) + "code", norm(ctx["screen_name"]) + "name"}:
-                    continue
-                if not field.get("link_field"):
-                    if field.get("required"):
-                        raise RegistryError(f"{name}: lookup has no explicit linked ID field")
-                    omitted.add(name)
-                    continue
-                lookup = self.registry.picker(field)
-                records = await self.lookup(lookup)
-                if not records and field.get("required"):
-                    if not self.request.auto_add_parents:
-                        raise RegistryError(f"{name}: no ERP records and automatic parent creation is off")
-                    if not owner:
-                        raise RegistryError(f"{name}: PIE does not identify its master screen")
-                    self.job.log.info(f"{ctx['screen_name']} needs {owner}; creating its missing ERP master first.")
-                    await self.ensure(await self.parent_context(owner), via=lookup)
-                    records = await self.lookup(lookup, fresh=True)
-                if not records:
-                    if field.get("required"):
-                        raise RegistryError(f"{name}: no eligible ERP records after creating its master")
-                    omitted.update({name, field["link_field"]})
-                    self.job.log.info(f"{name}: optional lookup has no eligible records and will be omitted.", ctx["screen_name"])
-                    continue
-                pools[name] = list(dict.fromkeys(str(record_value(r, lookup["display"], source=lookup["path"])) for r in records))[:100]
-                links[name] = (field, lookup, records)
-            # Code and Name linked to the same ID must describe one record.
-            # Generate one display value, then derive the others from that ID.
-            representatives, derived = {}, set()
-            for name, (field, _, _) in links.items():
-                linked = field["link_field"]
-                if linked in representatives:
-                    derived.add(name)
-                else:
-                    representatives[linked] = name
-            generation_fields = [f for f in ctx["fields"] if f["field_name"] not in omitted | derived]
-            self.job.start_screen(key, ctx["feature"].row_count or self.request.row_count)
-            self.job.log.info("Generating with verified ERP picker values.", ctx["screen_name"])
-            rows = await self.generate(ctx, generation_fields, pools, operation, existing, picker)
-            self.session()
-            if not rows:
-                raise RegistryError("Generation produced no rows")
-            prepared = []
-            for row in rows:
-                ids = {}
-                for name, (field, lookup, records) in links.items():
-                    linked = field["link_field"]
-                    value = row.get(name)
-                    candidates = ([r for r in records if record_value(r, lookup["id"], source=lookup["path"]) == ids[linked]]
-                                  if linked in ids else
-                                  [r for r in records if str(record_value(r, lookup["display"], source=lookup["path"])).strip().casefold() == str(value).strip().casefold()])
-                    if len(candidates) != 1:
-                        raise RegistryError(f"{name}={value}: no unique eligible ERP record; choose a specific record")
-                    record = candidates[0]
-                    row[name] = record_value(record, lookup["display"], source=lookup["path"])
-                    real_id = record_value(record, lookup["id"], source=lookup["path"])
-                    if linked in ids and ids[linked] != real_id:
-                        raise RegistryError(f"Fields sharing {linked} selected different ERP records")
-                    ids[linked] = real_id
-                for name in omitted:
-                    row.pop(name, None)
-                row.update(ids)
-                prepared.append(build_body(operation, row, ctx["fields"], self.session().header, ids, omitted))
-            result.rows, result.row_count = rows, len(rows)
-            stored = await self.checkpoint(result)
-            checkpointed = True
-            if len(stored) != len(rows):
-                raise RunStopped("Checkpoint row count differs from generated data; no rows will be pushed")
-            for index, (row, body, stored_row) in enumerate(zip(rows, prepared, stored)):
-                self.session()
-                row_id = stored_row["id"]
-                # Refresh immediately before a write. A previous run or another user may have saved it.
-                current = await self.lookup(picker, fresh=True)
-                record = match_record(current, row, ctx["fields"], picker, sid, self.owners)
-                if record is not None:
-                    await run_store.connected_push_state(self.request.profile.id, row_id, "saved", self.context)
-                    result.push_results.append({"index": index, "row_id": row_id, "status": "saved", "reused": True})
-                    self.job.log.info(f"Row {index + 1}: existing ERP record reused.", ctx["screen_name"])
-                    continue
-                await run_store.connected_push_state(self.request.profile.id, row_id, "pending", self.context)
-                try:
-                    response = await self.call(operation, body=body, save=True)
-                except (UnknownSave, RunStopped) as exc:
-                    await run_store.connected_push_state(self.request.profile.id, row_id, "unknown", self.context, str(exc))
-                    result.push_results.append({"index": index, "row_id": row_id, "status": "unknown", "message": str(exc)})
-                    raise
-                except RegistryError as exc:
-                    await run_store.connected_push_state(self.request.profile.id, row_id, "failed", self.context, str(exc))
-                    result.push_results.append({"index": index, "row_id": row_id, "status": "failed", "message": str(exc)})
-                    raise
-                self.cache.put(("save", sid, row_id), response)
-                self.cache.invalidate_lookups()
-                await run_store.connected_push_state(self.request.profile.id, row_id, "saved", self.context)
-                result.push_results.append({"index": index, "row_id": row_id, "status": "saved"})
-                rid = extract_saved_id(response, norm(save_path.split("/")[-2]))
-                if rid is None:
-                    found = match_record(await self.lookup(picker, fresh=True), row, ctx["fields"], picker, sid, self.owners)
-                    if found is None:
-                        raise RegistryError("ERP accepted this row, but its ID is not available yet. Reconcile before continuing.")
-                    rid = record_value(found, picker["id"], source=picker["path"])
-                self.cache.put(("record", sid, row_id), {"id": rid, "row": row})
-                self.job.log.info(f"Row {index + 1}: saved to {self.context['database']} and ERP ID resolved.", ctx["screen_name"])
-            self.done.add(sid)
-            self.job.add_result(key, result.model_dump(), status="done", row_count=len(rows))
-        except Exception as exc:
-            message = str(exc)
-            self.failed[sid] = message
-            result.status, result.message = "error", message
-            self.job.log.error(message, ctx["screen_name"])
-            self.job.add_result(key, result.model_dump(), status="failed", row_count=result.row_count, message=message)
-            if not checkpointed:
-                await self.checkpoint(result)
-            raise
-        finally:
-            self.stack.pop()
-
     async def run(self, contexts):
         try:
             async with run_store.connected_profile_lock(self.request.profile.id):
@@ -1024,25 +834,21 @@ class ConnectedRunner:
         self.contexts = {str(c.get("screen_id") or "").upper(): c for c in contexts if c.get("ok")}
         try:
             self.owners = await relationship_planner.table_owners()
-            # Both policies share ERP-first persistence and the same dependency plan.
             if getattr(self.request, "replay_run_id", None):
-                if getattr(self.request, "target_policy", "fresh") != "fresh":
-                    raise RegistryError("Stored replay requires the fresh-target policy")
-                self.replay = await run_store.replay_dataset(self.request.profile.id, self.request.replay_run_id)
-                roots = self.replay["plan"]["roots"]
-                self.selected, self.selected_count = set(roots), len(roots)
-                contexts = [await self.parent_context(sid) for sid in roots]
+                raise RegistryError("Replaying a stored run is no longer supported: generate, then use Push all")
             await self.plan_fresh(contexts)
-            # Fail missing read-back contracts before saving any ERP records.
+            # The saved record's ID is read from the target database (PIE's primary key field, else <Screen>Id).
             for sid in self.plan["order"]:
                 node = self.plan["screens"][sid]
-                _, id_field = await self.registry.read_operation(node["save_path"], self.session().api_host)
+                primary = [f["field_name"] for f in self.contexts[sid]["fields"] if f.get("primary_key")]
+                id_field = primary[0] if len(primary) == 1 else None
+                if not id_field:
+                    try:   # the screen's own picker names its ID column (Skill Domain: DomainId)
+                        id_field = self.registry.screen_picker(node["save_path"])["id"]
+                    except Exception:  # noqa: BLE001 - falls back to <Screen>Id
+                        id_field = node["save_path"].split("/")[-2] + "Id"
                 node["id_field"] = id_field
                 node["omitted"] = sorted(set(node["omitted"]) | {id_field})
-            if self.replay and self.plan != self.replay["plan"]:
-                raise RegistryError("Screen dependencies changed since this stored run; review or generate a new dataset")
-            if self.replay:
-                self.validate_replay_values()
             self.job.log.info("Save order: " + " → ".join(self.contexts[s]["screen_name"] for s in self.plan["order"]))
             await self.checkpoint(None)
             self.job.set_phase("running")

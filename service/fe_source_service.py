@@ -19,6 +19,12 @@ logger = logging.getLogger(__name__)
 _memory: dict[tuple[str, str], dict | None] = {}
 
 
+def stage2_enabled() -> bool:
+    """STAGE2_ENABLED=false turns the whole second source off (Angular form merge and inferred parents): Generate then behaves as
+    it did before Stage 2. Default: on."""
+    return os.getenv("STAGE2_ENABLED", "true").strip().lower() not in {"0", "false", "no", "off"}
+
+
 def _norm(text) -> str:
     return re.sub(r"[^a-z0-9]", "", str(text or "").lower())
 
@@ -210,7 +216,9 @@ async def load_infos(module_code: str, screen_name: str) -> list[dict] | None:
 
 
 async def merge_for_screen(module_code, screen_id, screen_name, pie_infos):
-    """-> (infos, gaps). Without a readable Angular source: (pie_infos, [])."""
+    """-> (infos, gaps). Without a readable Angular source (or with STAGE2_ENABLED=false): (pie_infos, [])."""
+    if not stage2_enabled():
+        return pie_infos, []
     fe = await load_infos(module_code, screen_name)
     if not fe:
         gap_record.remember(screen_id, "fe_merge", [])

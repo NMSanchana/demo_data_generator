@@ -155,6 +155,9 @@ def clear_cache():
 
 async def inferred_dependencies(screen_id) -> list[str]:
     """Parent screen IDs found from the pickers (used by the screen-level plan)."""
+    from service.fe_source_service import stage2_enabled
+    if not stage2_enabled():
+        return []
     info = _cache.get(str(screen_id).upper())
     if not info:
         return []
@@ -164,6 +167,9 @@ async def inferred_dependencies(screen_id) -> list[str]:
 
 async def annotate(screen_id, module, screen_name, infos):
     """Add parentScreenId / parentField / parentSource / externalController to field infos (camelCase)."""
+    from service.fe_source_service import stage2_enabled
+    if not stage2_enabled():
+        return infos
     fields = [{"field_name": i["name"], "lookup_source": i.get("lookupSource"), "link_field": i.get("linkField"),
                "fk_table": i.get("fkTable")} for i in infos]
     res = await resolve_screen(screen_id, module, screen_name, fields)
